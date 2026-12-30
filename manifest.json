@@ -1,11 +1,12 @@
 {
-  "schemaVersion": 1,
-  "id": "com.example.app",
-  "name": "Example App",
+  "schemaVersion": 2,
+  "id": "com.ffos.tshark",
+  "name": "Tshark 抓包分析",
   "version": "0.1.0",
-  "description": "Example App ffos app",
+  "description": "ffos tshark 抓包分析应用：选择接口与捕获过滤实时抓包，查看协议层级/统计，导出给 Wireshark 深入分析",
   "icon": "icon.svg",
   "trust": "trusted",
+  "permissions": ["root"],
   "entry": {
     "type": "iframe",
     "path": "/"

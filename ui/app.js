@@ -1,50 +1,559 @@
+// ffos · Tshark 抓包控制台前端脚本。
+// 对接同源相对路径 API（api/...），经 ffos 网关 /apps/com.ffos.tshark/ 子路径访问。
+// 所有颜色来自 styles.css 的 CSS 变量；明暗主题跟随系统/宿主（data-theme）。
 (function () {
   'use strict';
 
-  var APP_ID = 'com.example.app';
-  var output = document.getElementById('output');
+  // ===== 状态 =====
+  var state = {
+    sessions: [],        // 会话摘要列表（来自 GET api/captures）
+    activeId: null,      // 当前选中会话
+    runningId: null,     // 正在抓包的会话
+    packets: [],         // 当前会话包列表（服务端返回的分页数据）
+    packetTotal: 0,
+    parsedThrough: 0,
+    displayFilter: '',
+    activeTab: 'conv',
+    selectedNo: null,
+    pollTimer: null,
+    eventSource: null,
+    runtimeOk: false
+  };
 
-  // Host Bridge：所有消息使用顶层字段（type/v/appId + 消息专有字段）。
-  function send(type, fields) {
-    if (!window.parent || window.parent === window) {
+  function $(id) { return document.getElementById(id); }
+  var el = {};
+
+  // ===== 工具 =====
+  function escapeHtml(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function protoClass(p) {
+    var k = String(p || '').toLowerCase();
+    if (k.indexOf('tls') === 0) return 'tls';
+    if (k.indexOf('http') === 0) return 'http';
+    if (k.indexOf('dns') === 0) return 'dns';
+    if (k.indexOf('icmp') === 0) return 'icmp';
+    if (k.indexOf('arp') === 0) return 'arp';
+    if (k.indexOf('tcp') === 0) return 'tcp';
+    if (k.indexOf('udp') === 0) return 'udp';
+    return 'tcp';
+  }
+  function fmtTime(t) {
+    // tshark -T fields 的相对时间（秒）；显示为 mm:ss.ssssss
+    var v = Number(t);
+    if (isNaN(v)) return String(t || '');
+    var m = Math.floor(v / 60);
+    var s = v - m * 60;
+    return (m < 10 ? '0' + m : m) + ':' + (s < 10 ? '0' : '') + s.toFixed(6);
+  }
+  function activeSession() {
+    for (var i = 0; i < state.sessions.length; i++) {
+      if (state.sessions[i].id === state.activeId) return state.sessions[i];
+    }
+    return null;
+  }
+
+  // ===== API（相对路径） =====
+  // apiFetch 统一请求：返回 {ok, status, data}；网络错误与业务错误都转为 error 对象。
+  function apiFetch(path, options) {
+    options = options || {};
+    var init = { method: options.method || 'GET', headers: options.headers || {} };
+    if (options.body !== undefined) {
+      if (typeof options.body === 'string') {
+        init.body = options.body;
+        if (!init.headers['Content-Type']) init.headers['Content-Type'] = 'application/json';
+      } else {
+        init.body = options.body;
+      }
+    }
+    return fetch(path, init).then(function (resp) {
+      var ct = resp.headers.get('Content-Type') || '';
+      if (ct.indexOf('application/json') !== -1) {
+        return resp.json().then(function (data) {
+          return { ok: resp.ok, status: resp.status, data: data };
+        });
+      }
+      return { ok: resp.ok, status: resp.status, data: null };
+    }).catch(function (err) {
+      return { ok: false, status: 0, data: { error: { code: 'NETWORK', message: String(err) } } };
+    });
+  }
+  function errMessage(res) {
+    if (res && res.data && res.data.error) return res.data.error.message || res.data.error.code;
+    return '请求失败';
+  }
+  function showToast(msg) {
+    el.toast.textContent = msg;
+    el.toast.hidden = false;
+    if (showToast._t) clearTimeout(showToast._t);
+    showToast._t = setTimeout(function () { el.toast.hidden = true; }, 4200);
+  }
+
+  // ===== 接口列表（GET api/interfaces） =====
+  var interfacesCache = [];
+  function loadInterfaces() {
+    return apiFetch('api/interfaces').then(function (res) {
+      if (!res.ok) {
+        interfacesCache = [];
+        el.ifaceHint.textContent = '读取接口失败：' + errMessage(res);
+        return;
+      }
+      interfacesCache = (res.data && res.data.interfaces) || [];
+      renderInterfaces();
+    });
+  }
+  function renderInterfaces() {
+    var q = el.ifaceFilter.value.trim().toLowerCase();
+    var prev = el.ifaceSelect.value;
+    var list = interfacesCache.filter(function (i) {
+      return !q || i.name.toLowerCase().indexOf(q) !== -1 || (i.desc || '').toLowerCase().indexOf(q) !== -1;
+    });
+    el.ifaceSelect.innerHTML = '';
+    if (list.length === 0) {
+      var o = document.createElement('option');
+      o.value = ''; o.textContent = '没有匹配的接口';
+      el.ifaceSelect.appendChild(o);
+      el.ifaceHint.textContent = interfacesCache.length ? '换个关键词试试' : '未读到接口（dumpcap -D）';
       return;
     }
-    var msg = { type: type, v: 1, appId: APP_ID };
-    if (fields) {
-      Object.keys(fields).forEach(function (key) {
-        msg[key] = fields[key];
+    list.forEach(function (i) {
+      var o = document.createElement('option');
+      o.value = i.name;
+      o.textContent = i.name + (i.desc ? ' — ' + i.desc : '');
+      el.ifaceSelect.appendChild(o);
+    });
+    if (list.some(function (i) { return i.name === prev; })) el.ifaceSelect.value = prev;
+    el.ifaceHint.textContent = 'dumpcap -D 读取本机接口 · 匹配 ' + list.length + ' 个';
+  }
+
+  // ===== 会话列表与状态 =====
+  function loadCaptures() {
+    return apiFetch('api/captures').then(function (res) {
+      if (!res.ok) return;
+      state.sessions = (res.data && res.data.captures) || [];
+      // 当前会话若已不存在则回退到最后一个。
+      if (!state.sessions.some(function (s) { return s.id === state.activeId; })) {
+        state.activeId = state.sessions.length ? state.sessions[state.sessions.length - 1].id : null;
+        state.packets = [];
+        state.selectedNo = null;
+      }
+      // 运行中的会话记录。
+      state.runningId = null;
+      state.sessions.forEach(function (s) {
+        if (s.state === 'running') state.runningId = s.id;
       });
+      renderStatus();
+      renderPackets();
+    });
+  }
+  function renderStatus() {
+    var s = activeSession();
+    var running = !!(s && s.state === 'running');
+    el.statePill.className = 'pill ' + (running ? 'running' : (s && s.state === 'failed' ? 'dropped' : 'stopped'));
+    el.stateText.textContent = running ? '抓包中' : (s ? (s.state === 'failed' ? '失败' : '已停止') : '未抓包');
+    el.startBtn.disabled = !!state.runningId;
+    el.stopBtn.disabled = !state.runningId;
+    el.recvCount.textContent = s ? String(s.received) : '0';
+    var dropped = s ? s.dropped : 0;
+    el.dropPill.hidden = dropped <= 0;
+    el.dropCount.textContent = String(dropped);
+    el.lossBanner.hidden = dropped <= 0;
+    el.lossDropped.textContent = String(dropped);
+    el.lossReceived.textContent = s ? String(s.received) : '0';
+    el.exportBtn.disabled = !s || !s.packets;
+    // 缓冲提示联动。
+    var b = Number(el.bufferMiB.value) || 0;
+    if (b > 0 && b <= 2) {
+      el.bufferNote.className = 'note warn';
+      el.bufferNote.textContent = '当前缓冲 ' + b + ' MiB 偏小（默认仅 2 MiB），高速流量下容易丢包；建议至少 16 MiB。';
+    } else {
+      el.bufferNote.className = 'note';
+      el.bufferNote.textContent = '当前采集缓冲 ' + b + ' MiB；实时丢包数取自 dumpcap -S 统计（Received / Dropped）。';
     }
-    window.parent.postMessage(msg, '*');
+    // 会话下拉。
+    el.sessionSelect.innerHTML = '';
+    state.sessions.forEach(function (sess) {
+      var o = document.createElement('option');
+      o.value = sess.id;
+      var st = sess.state === 'running' ? '抓包中' : (sess.state === 'failed' ? '失败' : '已停止');
+      o.textContent = sess.id + ' · ' + sess.title + ' · ' + sess.packets + ' 包 · ' + st;
+      el.sessionSelect.appendChild(o);
+    });
+    if (state.activeId) el.sessionSelect.value = state.activeId;
   }
 
-  function show(value) {
-    if (output) {
-      output.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+  // ===== 包列表 =====
+  function renderPackets() {
+    var rows = state.packets;
+    el.packetBody.innerHTML = '';
+    rows.forEach(function (p) {
+      var tr = document.createElement('tr');
+      tr.dataset.no = String(p.number);
+      if (state.selectedNo === p.number) tr.className = 'selected';
+      tr.innerHTML =
+        '<td class="num muted">' + p.number + '</td>' +
+        '<td>' + escapeHtml(fmtTime(p.time)) + '</td>' +
+        '<td>' + escapeHtml(p.source) + '</td>' +
+        '<td>' + escapeHtml(p.dest) + '</td>' +
+        '<td><span class="chip ' + protoClass(p.protocol) + '">' + escapeHtml(p.protocol) + '</span></td>' +
+        '<td class="num">' + p.length + '</td>' +
+        '<td class="info-cell">' + escapeHtml(p.info) + '</td>';
+      tr.addEventListener('click', function () { selectPacket(p.number); });
+      el.packetBody.appendChild(tr);
+    });
+    el.packetEmpty.hidden = rows.length !== 0;
+    el.packetCounts.textContent = '共 ' + state.packetTotal + ' 包 · 显示 ' + rows.length + ' 包' +
+      (state.displayFilter ? ' · 过滤：' + state.displayFilter : '');
+    el.parsedTag.textContent = '已解析至第 ' + state.parsedThrough + ' 包';
+  }
+  function loadPackets() {
+    var s = activeSession();
+    if (!s) {
+      state.packets = []; state.packetTotal = 0; state.parsedThrough = 0;
+      renderPackets();
+      return Promise.resolve();
     }
+    var path = 'api/captures/' + encodeURIComponent(s.id) + '/packets?limit=400&filter=' +
+      encodeURIComponent(state.displayFilter);
+    return apiFetch(path).then(function (res) {
+      if (!res.ok) {
+        if (res.data && res.data.error && res.data.error.code === 'INVALID_FILTER') {
+          showToast('显示过滤器非法：' + state.displayFilter);
+        }
+        return;
+      }
+      state.packets = res.data.packets || [];
+      state.packetTotal = res.data.total || 0;
+      state.parsedThrough = res.data.parsedThroughPacket || 0;
+      renderPackets();
+    });
   }
 
-  window.addEventListener('message', function (event) {
-    var data = event.data;
-    if (!data || data.v !== 1) {
+  // ===== 包详情（协议树 + 十六进制） =====
+  function selectPacket(no) {
+    var s = activeSession();
+    if (!s) return;
+    state.selectedNo = no;
+    renderPackets();
+    apiFetch('api/captures/' + encodeURIComponent(s.id) + '/packets/' + no + '/detail').then(function (res) {
+      if (!res.ok) { showToast('读取包详情失败：' + errMessage(res)); return; }
+      renderDetail(res.data);
+    });
+  }
+  function renderDetail(d) {
+    var p = null;
+    for (var i = 0; i < state.packets.length; i++) {
+      if (state.packets[i].number === d.number) { p = state.packets[i]; break; }
+    }
+    el.detailTitle.innerHTML = '<h2>包详情</h2><span class="packet-no">#' + d.number + '</span>' +
+      (p ? '<span class="chip ' + protoClass(p.protocol) + '">' + escapeHtml(p.protocol) + '</span>' +
+        '<span>' + escapeHtml(p.source) + ' → ' + escapeHtml(p.dest) + '</span>' : '');
+    el.hexTitle.innerHTML = '<h2>字节</h2><span class="packet-no">#' + d.number + '</span>' +
+      (p ? '<span>' + p.length + ' bytes</span>' : '');
+    // 协议树：按缩进层级渲染可折叠树。
+    var tree = document.createElement('div');
+    tree.className = 'tree';
+    var lines = String(d.tree || '').split('\n');
+    var lastLayer = null;
+    lines.forEach(function (line) {
+      if (line.trim() === '') return;
+      var indent = line.match(/^(\s*)/)[1].length;
+      var isLayer = indent === 0;
+      var row = document.createElement('div');
+      row.className = 'tree-line ' + (isLayer ? 'layer' : 'child');
+      if (isLayer) {
+        var caret = document.createElement('span');
+        caret.className = 'caret';
+        caret.textContent = '▾';
+        row.appendChild(caret);
+      }
+      var text = document.createElement('span');
+      text.textContent = line.trim();
+      row.appendChild(text);
+      if (isLayer) {
+        lastLayer = row;
+        row.addEventListener('click', function () {
+          row.classList.toggle('collapsed');
+          row.querySelector('.caret').textContent = row.classList.contains('collapsed') ? '▸' : '▾';
+          // 折叠其后的子行。
+          var n = row.nextElementSibling;
+          while (n && n.classList.contains('child')) {
+            n.style.display = row.classList.contains('collapsed') ? 'none' : '';
+            n = n.nextElementSibling;
+          }
+        });
+      } else {
+        row.style.paddingLeft = Math.max(22, indent * 8) + 'px';
+      }
+      tree.appendChild(row);
+    });
+    el.detailBody.innerHTML = '';
+    el.detailBody.appendChild(tree);
+    // 十六进制。
+    var hex = document.createElement('div');
+    hex.className = 'hex';
+    hex.textContent = d.hex || '（无字节输出）';
+    el.hexBody.innerHTML = '';
+    el.hexBody.appendChild(hex);
+  }
+
+  // ===== 统计弹窗 =====
+  function openStats() {
+    renderStats();
+    el.statsOverlay.hidden = false;
+  }
+  function renderStats() {
+    var s = activeSession();
+    var body = el.statsPanel;
+    body.innerHTML = '';
+    if (!s) {
+      body.innerHTML = '<div class="empty-row">请先选择一个会话。</div>';
       return;
     }
-    if (data.type === 'ffos:context') {
-      var user = data.user || {};
-      show('用户: ' + (user.name || '') + '（角色: ' + (user.role || '') + '）');
-    }
-  });
+    var path = 'api/captures/' + encodeURIComponent(s.id) + '/stats?type=' +
+      encodeURIComponent(state.activeTab) + '&filter=' + encodeURIComponent(state.displayFilter);
+    body.innerHTML = '<div class="empty-row">统计计算中…</div>';
+    apiFetch(path).then(function (res) {
+      if (!res.ok) {
+        body.innerHTML = '<div class="empty-row">' + escapeHtml(errMessage(res)) + '</div>';
+        return;
+      }
+      var pre = document.createElement('pre');
+      pre.textContent = (res.data && res.data.text) || '（无统计数据）';
+      body.innerHTML = '';
+      body.appendChild(pre);
+    });
+  }
 
-  document.getElementById('btn-title').addEventListener('click', function () {
-    send('ffos:window.setTitle', { title: 'My App' });
-  });
-  document.getElementById('btn-notify').addEventListener('click', function () {
-    send('ffos:notify', { text: '来自独立应用示例的通知' });
-  });
+  // ===== 抓包设置与开始抓包 =====
+  function openSettings() {
+    if (state.runningId) return;
+    el.settingsOverlay.hidden = false;
+    loadInterfaces().then(function () { el.ifaceSelect.focus(); });
+  }
+  function closeSettings() { el.settingsOverlay.hidden = true; }
+  function startCaptureFromSettings() {
+    var iface = el.ifaceSelect.value;
+    if (!iface) { showToast('请先选择抓包接口。'); return; }
+    var cfg = {
+      interface: iface,
+      filter: el.captureFilter.value.trim(),
+      snaplen: Math.max(0, Number(el.snaplen.value) || 0),
+      promisc: !!el.promisc.checked,
+      bufferMiB: Math.max(1, Number(el.bufferMiB.value) || 16),
+      ringFilesizeMB: Math.max(1, Number(el.ringSize.value) || 64),
+      ringFiles: Math.max(1, Number(el.ringFiles.value) || 4),
+      duration: Math.max(0, Number(el.autoStop.value) || 0),
+      maxPackets: Math.max(0, Number(el.maxPackets.value) || 0)
+    };
+    el.settingsStart.disabled = true;
+    apiFetch('api/captures', { method: 'POST', body: JSON.stringify(cfg) }).then(function (res) {
+      el.settingsStart.disabled = false;
+      if (!res.ok) {
+        showToast('开始抓包失败：' + errMessage(res));
+        return;
+      }
+      closeSettings();
+      state.activeId = res.data.captureId;
+      state.runningId = res.data.captureId;
+      state.selectedNo = null;
+      state.packets = [];
+      state.packetTotal = 0;
+      state.parsedThrough = 0;
+      el.detailTitle.innerHTML = '<h2>包详情</h2><span class="muted">未选择数据包</span>';
+      el.detailBody.innerHTML = '<div class="detail-empty">抓包进行中，点击列表中的包查看协议层级与字节。</div>';
+      el.hexTitle.innerHTML = '<h2>字节</h2><span class="muted">未选择数据包</span>';
+      el.hexBody.innerHTML = '<div class="detail-empty">这里显示包字节（对应 tshark -x）。</div>';
+      showToast('已开始抓包：' + iface + (cfg.filter ? '（捕获过滤：' + cfg.filter + '）' : '') + ' · 缓冲 ' + cfg.bufferMiB + ' MiB');
+      loadCaptures().then(function () {
+        loadPackets();
+        startPolling();
+      });
+    });
+  }
+  function stopCapture() {
+    var id = state.runningId || state.activeId;
+    if (!id) return;
+    apiFetch('api/captures/' + encodeURIComponent(id) + '/stop', { method: 'POST' }).then(function (res) {
+      if (!res.ok) { showToast('停止失败：' + errMessage(res)); return; }
+      showToast('抓包已停止，数据已保留，可导出或继续查看。');
+      stopPolling();
+      loadCaptures().then(function () { loadPackets(); });
+    });
+  }
 
-  send('ffos:context', {});
-  fetch('api/hello', { credentials: 'same-origin' })
-    .then(function (resp) { return resp.json(); })
-    .then(function (data) { show(data); })
-    .catch(function (err) { show('API 请求失败: ' + err); });
+  // ===== 实时刷新（轮询包列表与状态，400ms） =====
+  function startPolling() {
+    stopPolling();
+    state.pollTimer = setInterval(function () {
+      if (!state.activeId) return;
+      loadCaptures();
+      loadPackets();
+    }, 700);
+  }
+  function stopPolling() {
+    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+  }
+
+  // ===== 显示过滤 =====
+  function applyFilter() {
+    state.displayFilter = el.displayFilter.value.trim();
+    loadPackets();
+  }
+  function clearFilter() {
+    el.displayFilter.value = '';
+    state.displayFilter = '';
+    loadPackets();
+  }
+
+  // ===== 导出 =====
+  function openExport() {
+    var s = activeSession();
+    if (!s) { showToast('请先选择一个会话。'); return; }
+    el.exportSession.textContent = s.id + '（' + s.packets + ' 包）';
+    el.exportFilterText.textContent = state.displayFilter || '无（导出全部）';
+    el.exportOverlay.hidden = false;
+    el.exportFormat.focus();
+  }
+  function confirmExport() {
+    var s = activeSession();
+    if (!s) return;
+    var fmt = el.exportFormat.value;
+    var useFilter = el.exportFiltered.checked && state.displayFilter;
+    var url = 'api/captures/' + encodeURIComponent(s.id) + '/export?format=' + encodeURIComponent(fmt) +
+      (useFilter ? '&filter=' + encodeURIComponent(state.displayFilter) : '');
+    el.exportOverlay.hidden = true;
+    // 通过隐藏 a 触发浏览器下载（网关会话由同源 cookie 携带）。
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = '';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    showToast('已请求导出：' + s.id + '.' + fmt + (useFilter ? '（显示过滤：' + state.displayFilter + '）' : ''));
+  }
+
+  // ===== 打开已有抓包文件（上传 -> 离线会话） =====
+  function openFilePick() { el.fileInput.click(); }
+  function uploadFile() {
+    var f = el.fileInput.files && el.fileInput.files[0];
+    if (!f) return;
+    var fd = new FormData();
+    fd.append('file', f);
+    showToast('正在上传并解析 ' + f.name + ' …');
+    apiFetch('api/import', { method: 'POST', body: fd }).then(function (res) {
+      el.fileInput.value = '';
+      if (!res.ok) { showToast('打开文件失败：' + errMessage(res)); return; }
+      state.activeId = res.data.captureId;
+      state.selectedNo = null;
+      showToast('已打开：' + f.name + '（' + res.data.capture.packets + ' 包）');
+      loadCaptures().then(function () {
+        loadPackets();
+        stopPolling();
+      });
+    });
+  }
+
+  // ===== 事件绑定 =====
+  function bindEvents() {
+    el.ifaceFilter.addEventListener('input', renderInterfaces);
+    el.bufferMiB.addEventListener('input', renderStatus);
+    el.startBtn.addEventListener('click', openSettings);
+    el.settingsCancel.addEventListener('click', closeSettings);
+    el.settingsStart.addEventListener('click', startCaptureFromSettings);
+    el.settingsOverlay.addEventListener('click', function (e) { if (e.target === el.settingsOverlay) closeSettings(); });
+    el.stopBtn.addEventListener('click', stopCapture);
+    el.sessionSelect.addEventListener('change', function () {
+      state.activeId = el.sessionSelect.value;
+      state.selectedNo = null;
+      state.packets = []; state.packetTotal = 0; state.parsedThrough = 0;
+      el.detailTitle.innerHTML = '<h2>包详情</h2><span class="muted">未选择数据包</span>';
+      el.detailBody.innerHTML = '<div class="detail-empty">在包列表点击任一数据包，这里显示协议层级（对应 tshark -V）。</div>';
+      el.hexTitle.innerHTML = '<h2>字节</h2><span class="muted">未选择数据包</span>';
+      el.hexBody.innerHTML = '<div class="detail-empty">这里显示包字节（对应 tshark -x）。</div>';
+      renderStatus();
+      renderPackets();
+      loadPackets();
+    });
+    el.displayFilter.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') applyFilter();
+    });
+    el.applyFilterBtn.addEventListener('click', applyFilter);
+    el.clearFilterBtn.addEventListener('click', clearFilter);
+    el.filterChips.addEventListener('click', function (e) {
+      var btn = e.target.closest('.chip-btn');
+      if (!btn) return;
+      el.displayFilter.value = btn.dataset.filter;
+      applyFilter();
+    });
+    el.statsBtn.addEventListener('click', openStats);
+    el.statsClose.addEventListener('click', function () { el.statsOverlay.hidden = true; });
+    el.statsOverlay.addEventListener('click', function (e) { if (e.target === el.statsOverlay) el.statsOverlay.hidden = true; });
+    el.exportBtn.addEventListener('click', openExport);
+    el.exportCancel.addEventListener('click', function () { el.exportOverlay.hidden = true; });
+    el.exportConfirm.addEventListener('click', confirmExport);
+    el.exportOverlay.addEventListener('click', function (e) { if (e.target === el.exportOverlay) el.exportOverlay.hidden = true; });
+    el.openFileBtn.addEventListener('click', openFilePick);
+    el.fileInput.addEventListener('change', uploadFile);
+    document.querySelectorAll('.tab').forEach(function (tab) {
+      tab.addEventListener('click', function () {
+        state.activeTab = tab.dataset.tab;
+        document.querySelectorAll('.tab').forEach(function (t) {
+          t.setAttribute('aria-selected', t === tab ? 'true' : 'false');
+        });
+        renderStats();
+      });
+    });
+  }
+
+  // ===== 启动 =====
+  function init() {
+    el = {
+      statePill: $('statePill'), stateText: $('stateText'),
+      recvPill: $('recvPill'), recvCount: $('recvCount'),
+      dropPill: $('dropPill'), dropCount: $('dropCount'),
+      startBtn: $('startBtn'), stopBtn: $('stopBtn'), statsBtn: $('statsBtn'),
+      exportBtn: $('exportBtn'), openFileBtn: $('openFileBtn'),
+      sessionSelect: $('sessionSelect'),
+      displayFilter: $('displayFilter'), applyFilterBtn: $('applyFilterBtn'), clearFilterBtn: $('clearFilterBtn'),
+      filterChips: $('filterChips'),
+      lossBanner: $('lossBanner'), lossDropped: $('lossDropped'), lossReceived: $('lossReceived'),
+      packetCounts: $('packetCounts'), parsedTag: $('parsedTag'),
+      packetBody: $('packetBody'), packetEmpty: $('packetEmpty'),
+      detailTitle: $('detailTitle'), detailBody: $('detailBody'),
+      hexTitle: $('hexTitle'), hexBody: $('hexBody'),
+      settingsOverlay: $('settingsOverlay'), settingsCancel: $('settingsCancel'), settingsStart: $('settingsStart'),
+      ifaceFilter: $('ifaceFilter'), ifaceSelect: $('ifaceSelect'), ifaceHint: $('ifaceHint'),
+      captureFilter: $('captureFilter'), snaplen: $('snaplen'), autoStop: $('autoStop'), maxPackets: $('maxPackets'),
+      promisc: $('promisc'), bufferMiB: $('bufferMiB'), ringSize: $('ringSize'), ringFiles: $('ringFiles'),
+      bufferNote: $('bufferNote'),
+      statsOverlay: $('statsOverlay'), statsClose: $('statsClose'), statsPanel: $('statsPanel'),
+      exportOverlay: $('exportOverlay'), exportSession: $('exportSession'), exportFormat: $('exportFormat'),
+      exportFiltered: $('exportFiltered'), exportFilterText: $('exportFilterText'),
+      exportCancel: $('exportCancel'), exportConfirm: $('exportConfirm'),
+      fileInput: $('fileInput'),
+      toast: $('toast')
+    };
+    bindEvents();
+    // 读取运行时健康状态。
+    apiFetch('api/health').then(function (res) {
+      var ok = res.ok && res.data && res.data.tsharkAvailable;
+      state.runtimeOk = !!ok;
+      if (!ok) showToast('tshark 运行时不可用：抓包、分析与导出将不可用（检查随包 bin/tshark）');
+    });
+    loadCaptures().then(function () {
+      renderStatus();
+      loadPackets();
+    });
+    renderInterfaces();
+    renderStatus();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
 })();

@@ -1,0 +1,562 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// CaptureConfig 是一次抓包会话的配置。JSON 字段与前端提交一致。
+type CaptureConfig struct {
+	Interface      string `json:"interface"`      // 抓包接口名或 "any"（必填）
+	Filter         string `json:"filter"`         // BPF 捕获过滤（-f），可为空
+	Snaplen        int    `json:"snaplen"`        // 抓包长度（-s），0 表示完整报文
+	Promisc        bool   `json:"promisc"`        // 混杂模式；false 时传 -p 关闭
+	BufferMiB      int    `json:"bufferMiB"`      // 采集缓冲（-B），默认 16
+	RingFilesizeMB int    `json:"ringFilesizeMB"` // 单个环形文件上限（MB），默认 64
+	RingFiles      int    `json:"ringFiles"`      // 环形文件个数，默认 4
+	Duration       int    `json:"duration"`       // 自动停止秒数（-a duration:N），0 不限
+	MaxPackets     int    `json:"maxPackets"`     // 自动停止包数（-a packets:N），0 不限
+}
+
+// CaptureState 表示会话状态。
+const (
+	CaptureStateRunning = "running"
+	CaptureStateStopped = "stopped"
+	CaptureStateFailed  = "failed"
+)
+
+// PacketRow 是包列表的一行（来自 tshark -T fields 的字段输出）。
+type PacketRow struct {
+	Number    int    `json:"number"`
+	Time      string `json:"time"`      // 相对时间（秒，6 位小数）
+	Source    string `json:"source"`    // _ws.col.Source（源地址:端口）
+	Dest      string `json:"dest"`      // _ws.col.Destination
+	Protocol  string `json:"protocol"`  // _ws.col.Protocol
+	Info      string `json:"info"`      // _ws.col.Info
+	Length    int    `json:"length"`    // frame.len
+	Protocols string `json:"protocols"` // frame.protocols（协议层级路径）
+}
+
+// Capture 是一个抓包会话，持有子进程、环形文件与增量解析结果。
+type Capture struct {
+	ID        string
+	Config    CaptureConfig
+	State     string
+	Dir       string   // 采集目录（$FFOS_APP_DATA_DIR/captures/<id>/）
+	Files     []string // 当前采集文件列表（按文件名排序）
+	FileSize  int64    // 采集目录内当前文件总字节数
+	Received  int64    // dumpcap -S 统计的 Received（累计）
+	Dropped   int64    // dumpcap -S 统计的 Dropped（累计）
+	StartedAt time.Time
+	StoppedAt time.Time
+
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	packets    []PacketRow                // 增量解析得到的完整包（按序号递增）
+	lastPacket int                        // 已解析到的最后帧号
+	fileStates map[string]*fileParseState // 各采集文件的增量解析进度
+	lastErr    string
+	stoppedCh  chan struct{}
+	statsCh    chan string // dumpcap -S 输出行
+}
+
+// captureManager 管理全部抓包会话（内存态；重启后历史会话文件保留但不再关联）。
+type captureManager struct {
+	rt        *Runtime
+	dataDir   string
+	mu        sync.Mutex
+	captures  map[string]*Capture
+	order     []string
+	nextID    int
+	onChanged func() // 状态变化回调（SSE 推送给已连接客户端）；可为 nil
+}
+
+// newCaptureManager 创建会话管理器。
+func newCaptureManager(rt *Runtime, dataDir string) *captureManager {
+	return &captureManager{rt: rt, dataDir: dataDir, captures: map[string]*Capture{}}
+}
+
+// normalizeConfig 校验并填充默认值；返回错误时由调用方返回 INVALID_REQUEST。
+func normalizeConfig(cfg *CaptureConfig) error {
+	cfg.Interface = strings.TrimSpace(cfg.Interface)
+	if cfg.Interface == "" {
+		return fmt.Errorf("抓包接口不能为空")
+	}
+	if len(cfg.Interface) > 64 || strings.ContainsAny(cfg.Interface, " \t\n\r") {
+		return fmt.Errorf("抓包接口名非法")
+	}
+	cfg.Filter = strings.TrimSpace(cfg.Filter)
+	if len(cfg.Filter) > 4096 {
+		return fmt.Errorf("捕获过滤过长")
+	}
+	if cfg.Snaplen < 0 || cfg.Snaplen > 262144 {
+		return fmt.Errorf("抓包长度非法（0..262144）")
+	}
+	if cfg.BufferMiB <= 0 {
+		cfg.BufferMiB = 16
+	}
+	if cfg.BufferMiB > 1024 {
+		return fmt.Errorf("采集缓冲非法（1..1024 MiB）")
+	}
+	if cfg.RingFilesizeMB <= 0 {
+		cfg.RingFilesizeMB = 64
+	}
+	if cfg.RingFilesizeMB > 4096 {
+		return fmt.Errorf("单文件上限非法（1..4096 MB）")
+	}
+	if cfg.RingFiles <= 0 {
+		cfg.RingFiles = 4
+	}
+	if cfg.RingFiles > 64 {
+		return fmt.Errorf("环形文件数非法（1..64）")
+	}
+	if cfg.Duration < 0 {
+		return fmt.Errorf("自动停止时长非法")
+	}
+	if cfg.MaxPackets < 0 {
+		return fmt.Errorf("包数上限非法")
+	}
+	return nil
+}
+
+// start 启动一次抓包：校验 BPF 过滤器（用 dumpcap -d -f 编译检查）、创建采集目录、
+// 启动 dumpcap 子进程并读取 -S 统计。返回 Capture 或错误。
+func (m *captureManager) start(cfg CaptureConfig) (*Capture, error) {
+	if !m.rt.Available() {
+		return nil, errRuntimeUnavailable
+	}
+	if err := normalizeConfig(&cfg); err != nil {
+		return nil, fmt.Errorf("%w: %v", errInvalidRequest, err)
+	}
+	if cfg.Filter != "" {
+		if err := m.validateBPFFilter(cfg.Filter); err != nil {
+			return nil, fmt.Errorf("%w: %v", errInvalidFilter, err)
+		}
+	}
+	if err := m.rt.EnsureTmpDir(); err != nil {
+		return nil, fmt.Errorf("%w: %v", errCaptureStartFailed, err)
+	}
+	m.mu.Lock()
+	m.nextID++
+	id := fmt.Sprintf("c-%03d", m.nextID)
+	m.mu.Unlock()
+
+	dir := filepath.Join(m.dataDir, "captures", id)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("%w: %v", errCaptureStartFailed, err)
+	}
+	// dumpcap 以 root 启动后丢弃 capabilities（无 CAP_DAC_OVERRIDE），若数据目录被
+	// ffos 重装时 chown 给专用用户，则 root 仅命中 group=root 位；逐级补 group/other
+	// 的 x 位，保证 dumpcap 能进入 captures/<id>/ 写入 -w 文件。
+	for _, p := range []string{m.dataDir, filepath.Join(m.dataDir, "captures"), dir} {
+		if err := ensureTraversableX(p); err != nil {
+			return nil, fmt.Errorf("%w: %v", errCaptureStartFailed, err)
+		}
+	}
+	cap := &Capture{
+		ID:        id,
+		Config:    cfg,
+		State:     CaptureStateRunning,
+		Dir:       dir,
+		StartedAt: time.Now(),
+		stoppedCh: make(chan struct{}),
+		statsCh:   make(chan string, 64),
+	}
+
+	// 采集文件名：dumpcap 环形模式使用固定前缀+序号（capture_00001_*.pcapng）。
+	outPattern := filepath.Join(dir, "capture.pcapng")
+	// 注意：dumpcap 的 -S（每秒统计）是 run_once 选项，与 -b 环形多文件互斥
+	// （源码 run_once_args==1 且 multi_files_on -> 报错 "Ring buffer requested, but a
+	// capture isn't being done." 并退出，不抓包）；因此不能传 -S。丢包统计改为在
+	// 进程结束时解析 dumpcap 输出的汇总行（见 applySummaryLine）。
+	args := []string{"-i", cfg.Interface, "-w", outPattern}
+	if cfg.Filter != "" {
+		args = append(args, "-f", cfg.Filter)
+	}
+	if cfg.Snaplen > 0 {
+		args = append(args, "-s", strconv.Itoa(cfg.Snaplen))
+	}
+	if !cfg.Promisc {
+		args = append(args, "-p")
+	}
+	args = append(args, "-B", strconv.Itoa(cfg.BufferMiB))
+	// 环形文件：单文件上限 + 文件数（dumpcap -b 参数单位为 kB）。
+	args = append(args, "-b", fmt.Sprintf("filesize:%d", cfg.RingFilesizeMB*1024), "-b", fmt.Sprintf("files:%d", cfg.RingFiles))
+	if cfg.Duration > 0 {
+		args = append(args, "-a", fmt.Sprintf("duration:%d", cfg.Duration))
+	}
+	if cfg.MaxPackets > 0 {
+		args = append(args, "-a", fmt.Sprintf("packets:%d", cfg.MaxPackets))
+	}
+	// 显式禁用 -Z 降权（root 运行时无需；不同版本参数兼容由 -Z "" 不传解决）。
+	cmd := m.rt.command(context.Background(), m.rt.Dumpcap, args...)
+	cmd.Dir = dir
+	// 仅接收 stdout；stderr 内容收集到缓冲区：用于错误记录与退出时的丢包汇总解析。
+	var stderrBuf strings.Builder
+	cmd.Stderr = &stderrBuf
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errCaptureStartFailed, err)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("%w: %v", errCaptureStartFailed, err)
+	}
+	cap.cmd = cmd
+
+	// 读取 stdout（dumpcap 抓包进度行如 "Packets: 13" / "File: ..."；4.2.2 无 -S 时仅进度）。
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 0, 64*1024), 256*1024)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+			select {
+			case cap.statsCh <- line:
+			default:
+			}
+		}
+	}()
+
+	// 等待子进程退出：更新状态并停掉后续解析；随后解析 stderr 里的丢包汇总。
+	go func() {
+		err := cmd.Wait()
+		cap.mu.Lock()
+		if cap.State == CaptureStateRunning {
+			if err != nil && !isSignalExit(err) {
+				cap.State = CaptureStateFailed
+				cap.lastErr = strings.TrimSpace(stderrBuf.String())
+			} else {
+				cap.State = CaptureStateStopped
+			}
+		}
+		cap.StoppedAt = time.Now()
+		cap.mu.Unlock()
+		// 抓包结束时 dumpcap 输出：
+		//   Packets received/dropped on interface 'lo': 43/0 (pcap:0/dumpcap:0/...)
+		// 从中更新 Received/Dropped（每秒实时统计不可用，因 -S 与 -b 互斥）。
+		applySummaryLines(cap, stderrBuf.String())
+		close(cap.stoppedCh)
+		if m.onChanged != nil {
+			m.onChanged()
+		}
+	}()
+
+	// 统计行解析并更新累计值。
+	go func() {
+		for {
+			select {
+			case line := <-cap.statsCh:
+				m.applyStatsLine(cap, line)
+			case <-cap.stoppedCh:
+				// 排空剩余统计行（非阻塞）。
+				for {
+					select {
+					case line := <-cap.statsCh:
+						m.applyStatsLine(cap, line)
+					default:
+						return
+					}
+				}
+			}
+		}
+	}()
+
+	m.mu.Lock()
+	m.captures[id] = cap
+	m.order = append(m.order, id)
+	m.mu.Unlock()
+
+	// 后台增量解析器：每 500ms 读取已写入的完整包（不阻塞 dumpcap）。
+	go m.parseLoop(cap)
+
+	if m.onChanged != nil {
+		m.onChanged()
+	}
+	return cap, nil
+}
+
+// isSignalExit 判断子进程是否被信号终止（我们主动 SIGTERM 停止时属正常停止）。
+func isSignalExit(err error) bool {
+	var ee *exec.ExitError
+	if err == nil {
+		return false
+	}
+	ee, ok := err.(*exec.ExitError)
+	if !ok {
+		return false
+	}
+	ws, ok := ee.Sys().(syscall.WaitStatus)
+	if !ok {
+		return false
+	}
+	return ws.Signaled()
+}
+
+// statsLineRe 匹配 dumpcap -S -M 输出行：字段以制表符分隔，第 2、3 列为 Recevied/Dropped。
+// 例：`enp2s0\t\t\t0\t192.168.50.33\tnetwork\t` 或 `lo\t100\t3`。
+var statsLineRe = regexp.MustCompile(`^(.+?)[\t ]+(\d+)[\t ]+(\d+)`)
+
+// summaryLineRe 匹配 dumpcap 结束汇总行：
+// "Packets received/dropped on interface 'lo': 43/0 (pcap:0/dumpcap:0/flushed:0/ps_ifdrop:0) (100.0%)"。
+// 该行在 dumpcap 退出时输出（-a 自动停止或 SIGTERM），用于更新会话 Received/Dropped。
+var summaryLineRe = regexp.MustCompile(`received/dropped on interface '[^']*':\s*(\d+)/(\d+)`)
+
+// applySummaryLines 从 dumpcap stderr 中解析丢包汇总行并更新会话统计。
+// 说明：dumpcap 4.2.2 的 -S（每秒统计）是 run_once 选项，与 -b 环形文件互斥，
+// 抓包期间无法每秒取统计；因此只能取退出时的汇总值（Received/Dropped）。
+func applySummaryLines(cap *Capture, stderr string) {
+	m := summaryLineRe.FindAllStringSubmatch(stderr, -1)
+	if len(m) == 0 {
+		return
+	}
+	var recv, drop int64
+	for _, sm := range m {
+		r, err1 := strconv.ParseInt(sm[1], 10, 64)
+		d, err2 := strconv.ParseInt(sm[2], 10, 64)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		recv += r
+		drop += d
+	}
+	cap.mu.Lock()
+	if recv > cap.Received {
+		cap.Received = recv
+	}
+	if drop > cap.Dropped {
+		cap.Dropped = drop
+	}
+	cap.mu.Unlock()
+}
+
+// applyStatsLine 解析一行 -S 统计并累加。dumpcap 每秒输出一次累计值（按接口），
+// 这里取全接口累计最大值：多接口同时抓包时避免重复累加同一秒的多个接口行。
+func (m *captureManager) applyStatsLine(cap *Capture, line string) {
+	// 机器可读模式字段：<iface>\t<received>\t<dropped>（也可能带额外列）。
+	fields := strings.Split(line, "\t")
+	if len(fields) >= 3 {
+		recv, err1 := strconv.ParseInt(strings.TrimSpace(fields[len(fields)-2]), 10, 64)
+		drop, err2 := strconv.ParseInt(strings.TrimSpace(fields[len(fields)-1]), 10, 64)
+		// 有些版本首列后带空列；优先按最后两列读取（Received/Dropped 在末尾）。
+		if err1 == nil && err2 == nil {
+			cap.mu.Lock()
+			if recv > cap.Received {
+				cap.Received = recv
+			}
+			if drop > cap.Dropped {
+				cap.Dropped = drop
+			}
+			cap.mu.Unlock()
+			return
+		}
+	}
+	// 回退：正则从行中取前两个数字。
+	match := statsLineRe.FindStringSubmatch(line)
+	if match == nil {
+		return
+	}
+	recv, err1 := strconv.ParseInt(match[2], 10, 64)
+	drop, err2 := strconv.ParseInt(match[3], 10, 64)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	cap.mu.Lock()
+	if recv > cap.Received {
+		cap.Received = recv
+	}
+	if drop > cap.Dropped {
+		cap.Dropped = drop
+	}
+	cap.mu.Unlock()
+}
+
+// validateBPFFilter 用 dumpcap -d -f 编译检查 BPF 过滤表达式。
+// dumpcap -d 输出 BPF 程序；语法非法时输出以 "can't parse filter expression" 开头并退出非零。
+func (m *captureManager) validateBPFFilter(filter string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := m.rt.command(ctx, m.rt.Dumpcap, "-d", "-f", filter)
+	var out, errBuf strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	// dumpcap -d 在无抓包权限时也可能继续输出 BPF 程序；只要 stderr/out 没有解析失败即视为合法。
+	combined := strings.ToLower(out.String() + "\n" + errBuf.String())
+	if strings.Contains(combined, "can't parse filter expression") ||
+		strings.Contains(combined, "syntax error") ||
+		strings.Contains(combined, "invalid capture filter") ||
+		strings.Contains(combined, "isn't a valid capture filter") ||
+		strings.Contains(combined, "invalid filter") {
+		return fmt.Errorf("捕获过滤器非法：%s", filter)
+	}
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() == 0 {
+			return nil
+		}
+		// 非语法错误（权限等）不判定为过滤器非法，允许继续（root 运行时正常）。
+	}
+	return nil
+}
+
+// stop 停止会话（SIGTERM 并等待退出）。已停止直接返回。
+func (m *captureManager) stop(cap *Capture) error {
+	cap.mu.Lock()
+	if cap.State != CaptureStateRunning || cap.cmd == nil || cap.cmd.Process == nil {
+		cap.mu.Unlock()
+		return nil
+	}
+	proc := cap.cmd.Process
+	cap.mu.Unlock()
+	_ = proc.Signal(syscall.SIGTERM)
+	select {
+	case <-cap.stoppedCh:
+	case <-time.After(5 * time.Second):
+		_ = proc.Kill()
+		<-cap.stoppedCh
+	}
+	if m.onChanged != nil {
+		m.onChanged()
+	}
+	return nil
+}
+
+// remove 停止并删除会话及其采集文件。
+func (m *captureManager) remove(id string) error {
+	m.mu.Lock()
+	cap, ok := m.captures[id]
+	if !ok {
+		m.mu.Unlock()
+		return errNotFound
+	}
+	delete(m.captures, id)
+	m.mu.Unlock()
+	_ = m.stop(cap)
+	_ = os.RemoveAll(cap.Dir)
+	if m.onChanged != nil {
+		m.onChanged()
+	}
+	return nil
+}
+
+// get 按 id 取会话。
+func (m *captureManager) get(id string) (*Capture, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.captures[id]
+	return c, ok
+}
+
+// list 返回会话快照（按创建顺序）。
+func (m *captureManager) list() []*Capture {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*Capture, 0, len(m.order))
+	for _, id := range m.order {
+		if c, ok := m.captures[id]; ok {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// captureFiles 返回会话目录内当前抓包文件（按名字排序）。
+func (m *captureManager) captureFiles(cap *Capture) []string {
+	entries, err := os.ReadDir(cap.Dir)
+	if err != nil {
+		return nil
+	}
+	var files []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, "capture") && (strings.HasSuffix(name, ".pcapng") || strings.HasSuffix(name, ".pcap")) {
+			files = append(files, filepath.Join(cap.Dir, name))
+		}
+	}
+	sort.Strings(files)
+	return files
+}
+
+// dirSize 统计会话目录内抓包文件总字节数。
+func (m *captureManager) dirSize(cap *Capture) int64 {
+	var total int64
+	for _, f := range m.captureFiles(cap) {
+		if st, err := os.Stat(f); err == nil {
+			total += st.Size()
+		}
+	}
+	return total
+}
+
+// snapshot 返回会话的只读摘要（供 API/列表使用）。
+type CaptureSummary struct {
+	ID           string        `json:"id"`
+	Title        string        `json:"title"`
+	Interface    string        `json:"interface"`
+	Filter       string        `json:"filter"`
+	State        string        `json:"state"`
+	Received     int64         `json:"received"`
+	Dropped      int64         `json:"dropped"`
+	Packets      int           `json:"packets"`
+	Files        int           `json:"files"`
+	SizeBytes    int64         `json:"sizeBytes"`
+	StartedAt    string        `json:"startedAt"`
+	StoppedAt    string        `json:"stoppedAt,omitempty"`
+	Error        string        `json:"error,omitempty"`
+	Config       CaptureConfig `json:"config"`
+	ParseThrough int           `json:"parsedThroughPacket"`
+}
+
+// summary 生成会话摘要（加锁读取字段）。
+func (m *captureManager) summary(cap *Capture) CaptureSummary {
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	files := m.captureFiles(cap)
+	s := CaptureSummary{
+		ID:           cap.ID,
+		Title:        cap.Config.Interface,
+		Interface:    cap.Config.Interface,
+		Filter:       cap.Config.Filter,
+		State:        cap.State,
+		Received:     cap.Received,
+		Dropped:      cap.Dropped,
+		Packets:      len(cap.packets),
+		Files:        len(files),
+		SizeBytes:    m.dirSize(cap),
+		StartedAt:    cap.StartedAt.Format(time.RFC3339),
+		Config:       cap.Config,
+		ParseThrough: cap.lastPacket,
+		Error:        cap.lastErr,
+	}
+	if !cap.StoppedAt.IsZero() {
+		s.StoppedAt = cap.StoppedAt.Format(time.RFC3339)
+	}
+	return s
+}
+
+// stopAll 在服务退出时停止所有运行中会话。
+func (m *captureManager) stopAll() {
+	for _, cap := range m.list() {
+		_ = m.stop(cap)
+	}
+}
+
+// cleanupTemp 清理运行时临时目录。
+func (m *captureManager) cleanupTemp() {
+	_ = os.RemoveAll(filepath.Join(m.dataDir, "tmp"))
+}

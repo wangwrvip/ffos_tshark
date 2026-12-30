@@ -3,28 +3,198 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ffos App</title>
-  <style>
-    body { margin: 0; font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; }
-    main { max-width: 720px; margin: 48px auto; padding: 0 20px; }
-    h1 { font-size: 24px; }
-    .card { background: #1e293b; border-radius: 12px; padding: 16px 20px; margin: 16px 0; }
-    button { margin: 4px 8px 4px 0; padding: 8px 14px; border-radius: 8px; border: 0; cursor: pointer; background: #3b82f6; color: #fff; }
-    pre { white-space: pre-wrap; word-break: break-all; margin: 0; }
-  </style>
+  <title>ffos · Tshark 抓包分析</title>
+  <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
-  <main>
-    <h1>ffos 独立应用示例</h1>
-    <div class="card">
-      <p>页面通过子路径加载，API 使用相对地址 <code>api/hello</code>。</p>
-      <button id="btn-title" type="button">设置窗口标题</button>
-      <button id="btn-notify" type="button">发送通知</button>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-tag">ffos · tshark</span>
+      <h1>抓包控制台</h1>
     </div>
-    <div class="card">
-      <pre id="output">等待上下文…</pre>
+    <div class="status-group">
+      <span class="pill stopped" id="statePill"><span class="dot"></span><span id="stateText">未抓包</span></span>
+      <span class="pill" id="recvPill">接收 <span id="recvCount">0</span></span>
+      <span class="pill dropped" id="dropPill" hidden>丢包 <span id="dropCount">0</span></span>
+      <select class="session-select" id="sessionSelect" aria-label="抓包会话"></select>
+      <button class="btn primary" id="startBtn" type="button">开始抓包</button>
+      <button class="btn danger" id="stopBtn" type="button" disabled>停止</button>
+      <button class="btn" id="statsBtn" type="button">统计</button>
+      <button class="btn" id="exportBtn" type="button" disabled>导出</button>
+      <button class="btn" id="openFileBtn" type="button">打开文件</button>
     </div>
+  </header>
+
+  <div class="filterbar" aria-label="显示过滤器">
+    <span class="filter-label">显示过滤 -Y</span>
+    <input id="displayFilter" type="text" placeholder="应用显示过滤器… 如 tcp、udp、http、tcp.port==80、ip.addr==192.168.1.10" spellcheck="false" autocomplete="off" aria-label="显示过滤器">
+    <div class="chips" id="filterChips">
+      <button class="chip-btn" type="button" data-filter="tcp">tcp</button>
+      <button class="chip-btn" type="button" data-filter="udp">udp</button>
+      <button class="chip-btn" type="button" data-filter="http">http</button>
+      <button class="chip-btn" type="button" data-filter="dns">dns</button>
+      <button class="chip-btn" type="button" data-filter="tls">tls</button>
+      <button class="chip-btn" type="button" data-filter="icmp">icmp</button>
+    </div>
+  </div>
+
+  <div class="loss-banner" id="lossBanner" hidden>
+    <span>检测到丢包：<strong id="lossDropped">0</strong> / <strong id="lossReceived">0</strong> 包（dumpcap -S 统计）。可增大采集缓冲 -B、缩小捕获过滤范围，或降低采集速率。</span>
+  </div>
+
+  <main class="main">
+    <section class="packet-card" aria-label="数据包列表">
+      <div class="table-toolbar">
+        <div class="counts" id="packetCounts">共 0 包 · 显示 0 包</div>
+        <div class="actions">
+          <span class="counts" id="parsedTag">已解析至第 0 包</span>
+          <button class="btn small" id="applyFilterBtn" type="button">应用过滤</button>
+          <button class="btn small" id="clearFilterBtn" type="button">清除过滤</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data" id="packetTable">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>时间</th>
+              <th>源地址</th>
+              <th>目的地址</th>
+              <th>协议</th>
+              <th class="num">长度</th>
+              <th>摘要</th>
+            </tr>
+          </thead>
+          <tbody id="packetBody"></tbody>
+        </table>
+        <div class="empty-row" id="packetEmpty">没有匹配的数据包。可点击「开始抓包」，或清空显示过滤器。</div>
+      </div>
+    </section>
+
+    <section class="detail-split" aria-label="数据包详情">
+      <div class="detail-pane">
+        <div class="pane-head" id="detailTitle"><h2>包详情</h2><span class="muted">未选择数据包</span></div>
+        <div class="pane-body" id="detailBody">
+          <div class="detail-empty">在包列表点击任一数据包，这里显示协议层级（对应 tshark -V）。</div>
+        </div>
+      </div>
+      <div class="detail-pane">
+        <div class="pane-head" id="hexTitle"><h2>字节</h2><span class="muted">未选择数据包</span></div>
+        <div class="pane-body" id="hexBody">
+          <div class="detail-empty">这里显示包字节（对应 tshark -x）。</div>
+        </div>
+      </div>
+    </section>
   </main>
+
+  <!-- 抓包设置弹窗：点开始抓包先弹出 -->
+  <div class="overlay" id="settingsOverlay" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <h3 id="settingsTitle">抓包设置</h3>
+      <p class="sub">设置接口、捕获过滤与缓存参数，点击「开始抓包」后开始采集。</p>
+      <div class="row2">
+        <div class="field">
+          <label for="ifaceFilter">接口过滤</label>
+          <input id="ifaceFilter" type="text" placeholder="按名称或描述筛选接口" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="ifaceSelect">抓包接口</label>
+          <select id="ifaceSelect"></select>
+          <span class="hint" id="ifaceHint">dumpcap -D 读取本机接口</span>
+        </div>
+      </div>
+      <div class="field">
+        <label for="captureFilter">捕获过滤（BPF，-f）</label>
+        <input id="captureFilter" type="text" value="" spellcheck="false" autocomplete="off">
+        <span class="hint">采集时生效，减少无用包进入缓冲</span>
+      </div>
+      <div class="row3">
+        <div class="field">
+          <label for="snaplen">抓包长度（-s）</label>
+          <input id="snaplen" type="number" min="0" value="0">
+          <span class="hint">0 = 完整报文</span>
+        </div>
+        <div class="field">
+          <label for="autoStop">自动停止（-a）</label>
+          <input id="autoStop" type="number" min="0" value="0">
+          <span class="hint">秒，0 = 手动停止</span>
+        </div>
+        <div class="field">
+          <label for="maxPackets">包数上限（-c）</label>
+          <input id="maxPackets" type="number" min="0" value="0">
+          <span class="hint">0 = 不限</span>
+        </div>
+      </div>
+      <label class="check"><input id="promisc" type="checkbox"> 混杂模式（默认关闭 -p）</label>
+      <div class="section-label">缓存与磁盘（防丢包）</div>
+      <div class="row3">
+        <div class="field">
+          <label for="bufferMiB">采集缓冲 -B</label>
+          <input id="bufferMiB" type="number" min="1" max="1024" value="16">
+          <span class="hint">MiB</span>
+        </div>
+        <div class="field">
+          <label for="ringSize">单文件上限</label>
+          <input id="ringSize" type="number" min="1" value="64">
+          <span class="hint">MB</span>
+        </div>
+        <div class="field">
+          <label for="ringFiles">环形文件数</label>
+          <input id="ringFiles" type="number" min="1" value="4">
+          <span class="hint">个</span>
+        </div>
+      </div>
+      <div class="note" id="bufferNote">默认 dumpcap 缓冲仅 2 MiB，易丢包；建议放大到 16 MiB 以上。实时丢包数取自 dumpcap -S 统计。</div>
+      <div class="actions">
+        <button class="btn" id="settingsCancel" type="button">取消</button>
+        <button class="btn primary" id="settingsStart" type="button">开始抓包</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 统计弹窗 -->
+  <div class="overlay" id="statsOverlay" hidden>
+    <div class="dialog wide" role="dialog" aria-modal="true" aria-labelledby="statsTitle">
+      <h3 id="statsTitle">统计</h3>
+      <div class="tabs" role="tablist" aria-label="统计视图">
+        <button class="tab" role="tab" aria-selected="true" data-tab="conv" type="button">会话</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="endpoints" type="button">端点</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="protocols" type="button">协议层级</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="io" type="button">IO 速率</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="expert" type="button">专家信息</button>
+      </div>
+      <div class="stats-body" id="statsPanel" role="tabpanel" aria-live="polite"></div>
+      <div class="actions">
+        <button class="btn" id="statsClose" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 导出弹窗 -->
+  <div class="overlay" id="exportOverlay" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="exportTitle">
+      <h3 id="exportTitle">导出给 Wireshark</h3>
+      <p class="sub">导出当前会话（<span id="exportSession">—</span>）的抓包文件，可在桌面 Wireshark 中做详细分析。</p>
+      <div class="field">
+        <label for="exportFormat">文件格式</label>
+        <select id="exportFormat">
+          <option value="pcapng">pcapng（推荐，保留接口与注释）</option>
+          <option value="pcap">pcap（经典格式，兼容旧版 Wireshark）</option>
+        </select>
+      </div>
+      <label class="check"><input id="exportFiltered" type="checkbox" checked> 应用当前显示过滤器（<span id="exportFilterText">—</span>）</label>
+      <div class="actions">
+        <button class="btn" id="exportCancel" type="button">取消</button>
+        <button class="btn primary" id="exportConfirm" type="button">导出</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 打开已有文件（隐藏的 file input） -->
+  <input type="file" id="fileInput" accept=".pcap,.pcapng,.cap" hidden>
+
+  <div class="toast" id="toast" hidden role="status"></div>
+
   <script src="./app.js"></script>
 </body>
 </html>

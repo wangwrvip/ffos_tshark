@@ -1,11 +1,17 @@
-#!/usr/bin/env bash
 # 将应用运行所需文件打包为 .opkg（tar.gz），manifest.json 位于包根。
 # 只打包运行时白名单：manifest.json、manifest.icon 指向的图标、可选 app-key.json、
-# ui/（存在时）与服务应用 manifest.service.command[0]；源码、文档、工具、测试、
-# 构建脚本与本地文件不会进入安装包。依赖 python3 解析 manifest.json。
+# ui/（存在时）、服务应用 manifest.service.command[0]，以及本应用扩展运行时：
+# bin/tshark、bin/dumpcap、bin/capinfos、bin/mergecap、lib/（依赖库）、
+# share/wireshark/（协议数据）。源码、文档、工具、测试、构建脚本与本地文件不会进入
+# 安装包。依赖 python3 解析 manifest.json。
 # 用法：scripts/pack-app.sh <app-dir> <output.opkg>
 # 退出码：0 成功；1 参数错误、清单/必需文件缺失、路径非法或打包失败。
 set -euo pipefail
+
+# 应用级扩展运行时：tshark 运行时由服务端按固定路径 exec 启动，不在 manifest 中声明。
+# bin/ 下的 4 个可执行文件必须存在且可执行；lib/ 与 share/wireshark/ 为随包依赖。
+EXTRA_RUNTIME_BINS=(bin/tshark bin/dumpcap bin/capinfos bin/mergecap)
+EXTRA_RUNTIME_DIRS=(lib share/wireshark)
 
 if [ "$#" -ne 2 ]; then
   echo "用法：$0 <app-dir> <output.opkg>" >&2
@@ -95,8 +101,8 @@ if [ "$IS_STATIC" = "1" ] && [ ! -f "$APP_DIR/ui/index.html" ]; then
   exit 1
 fi
 if [ -n "$SERVICE_EXEC" ]; then
-  if [ ! -f "$APP_DIR/$SERVICE_EXEC" ]; then
-    echo "错误：缺少服务可执行文件 $SERVICE_EXEC，请先执行 make build" >&2
+  if [ ! -x "$APP_DIR/$SERVICE_EXEC" ]; then
+    echo "错误：$SERVICE_EXEC 不存在或不可执行，请先执行 make build" >&2
     exit 1
   fi
   if grep -q "ffos-app-unbuilt-placeholder" "$APP_DIR/$SERVICE_EXEC" 2>/dev/null; then
@@ -104,6 +110,20 @@ if [ -n "$SERVICE_EXEC" ]; then
     exit 1
   fi
 fi
+
+# 校验扩展运行时：4 个可执行文件必须存在且可执行；lib/ 与 share/wireshark/ 必须存在。
+for extra in "${EXTRA_RUNTIME_BINS[@]}"; do
+  if [ ! -x "$APP_DIR/$extra" ]; then
+    echo "错误：$extra 不存在或不可执行，请先执行 make fetch-tshark && make build" >&2
+    exit 1
+  fi
+done
+for extra_dir in "${EXTRA_RUNTIME_DIRS[@]}"; do
+  if [ ! -d "$APP_DIR/$extra_dir" ]; then
+    echo "错误：缺少扩展运行时目录 $extra_dir，请先执行 make fetch-tshark && make build" >&2
+    exit 1
+  fi
+done
 
 OUT_DIR="$(dirname "$OUTPUT")"
 mkdir -p "$OUT_DIR"
@@ -140,6 +160,12 @@ OUT_ABS="$(cd "$OUT_DIR" && pwd)/$(basename "$OUTPUT")"
   if [ -n "$SERVICE_EXEC" ]; then
     add_entry "$SERVICE_EXEC"
   fi
+  for extra in "${EXTRA_RUNTIME_BINS[@]}"; do
+    add_entry "$extra"
+  done
+  for extra_dir in "${EXTRA_RUNTIME_DIRS[@]}"; do
+    add_entry "$extra_dir"
+  done
   # 白名单内再排除开发/测试残留：依赖目录、构建输出、旧包、测试脚本与系统垃圾文件。
   tar -czf "$OUT_ABS" \
     --exclude='.git' --exclude='node_modules' --exclude='dist' --exclude='.ffos-dev' \

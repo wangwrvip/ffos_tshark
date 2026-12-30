@@ -1,7 +1,12 @@
-bin/*
-!bin/server
+bin/
+lib/
+share/
 dist/
+build/
+third_party/
+.tmp/
 .ffos-dev/
+.doc-kit/
 *.opkg
 app-key.json
 

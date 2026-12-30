@@ -1,3 +1,3 @@
-module example.com/myapp
+module example.com/ffos-tshark
 
 go 1.22

@@ -3,7 +3,7 @@
 | 属性 | 值 |
 | --- | --- |
 | 需求编号 | REQ-001 |
-| 状态 | 待开始 |
+| 状态 | 已完成 |
 | 涉及模块 | tshark（服务 + 前端 + 随包 tshark 运行时） |
 | 关联任务 | TASK-001 |
 
@@ -23,7 +23,7 @@ ffos 上需要一个在浏览器里就能用的网络抓包/分析工具：当�
 做成一个 ffos 服务应用 `com.ffos.tshark`（显示名「tshark 抓包分析」），提供：
 
 1. **实时抓包**：选择接口（`dumpcap -D` 列表）、捕获过滤器（BPF，`-f`）、snaplen、混杂模式、自动停止条件；抓包期间实时展示包列表，停止后可保存/导出。
-2. **缓存与丢包控制**：dumpcap 采集缓冲可配（`-B`，默认放大到 16 MiB 或可配）、按 `-S` 采集各接口 Received/Dropped 丢包统计并在界面显示；采集写盘用环形文件（`-b filesize/files/duration`）限制磁盘占用；解析在 Go 服务侧异步进行，增量读取已写入的完整包，不阻塞抓包进程。
+2. **缓存与丢包控制**：dumpcap 采集缓冲可配（`-B`，默认放大到 16 MiB 或可配）、抓包结束时解析 dumpcap stderr 汇总行（`Packets received/dropped on interface '<x>': R/D`）更新 Received/Dropped 并在界面显示；采集写盘用环形文件（`-b filesize/files/duration`）限制磁盘占用；解析在 Go 服务侧异步进行，增量读取已写入的完整包，不阻塞抓包进程。（`-S` 是 dumpcap 的 run_once 选项，与 `-b` 环形多文件互斥，抓包命令不得使用。）
 3. **接口过滤与显示过滤**：接口列表过滤；显示过滤器（Wireshark 语法 `-Y`）对包列表与服务端检索生效；抓包过滤器（BPF `-f`）在采集时生效。
 4. **简单分析**：包列表（时间/源/目的/协议/长度/摘要）、单包详情树（`-V`）、统计页（会话 `conv,*`、端点 `endpoints,*`、协议层级 `io,phs`、IO 速率 `io,stat`、专家信息 `expert`）、`-G fields/protocols` 提供过滤字段提示。
 5. **导出**：把当前抓取或过滤后的结果导出 `.pcapng`/`.pcap`、或导出原始采集文件，供桌面 Wireshark 进一步分析；可选按显示过滤导出。
@@ -50,7 +50,7 @@ ffos 上需要一个在浏览器里就能用的网络抓包/分析工具：当�
 | AC-1 | `manifest.json` 的 id 为 `com.ffos.tshark`、`schemaVersion: 2`、`permissions: ["root"]`、服务命令 `bin/server`；`make pack` 产物只含白名单文件（含随包 tshark 运行时） | `ffos-app validate .`、`make pack`、`tar -tzf` 检查 |
 | AC-2 | 接口页能列出本机接口（读取 `dumpcap -D`），并支持接口名称过滤 | 本机运行后用 curl 调 API 检查返回 JSON |
 | AC-3 | 开始实时抓包可带 BPF 捕获过滤（`-f`）、snaplen、混杂模式、自动停止条件；抓包中包列表通过 SSE/轮询持续增长；停止后会话状态为已停止且数据保留 | 本机以假/真实 dumpcap 冒烟脚本 + 手工接口测试 |
-| AC-4 | 采集缓冲 `-B` 可配置、环形文件大小/数量可配置；界面显示采集统计（Received/Dropped）与丢包数；丢包数 > 0 时给出提示 | 单元测试 + API 返回 JSON 字段检查 |
+| AC-4 | 采集缓冲 `-B` 可配置、环形文件大小/数量可配置；抓包结束时解析 dumpcap 汇总行，界面显示采集统计（Received/Dropped）与丢包数；丢包数 > 0 时给出提示 | 单元测试 + API 返回 JSON 字段检查 |
 | AC-5 | 包列表支持显示过滤器 `-Y` 服务端过滤、分页；单包详情可展协议层级树；字段提示来自 `-G fields/protocols` 缓存 | 本机用样例 pcap + curl 检查 |
 | AC-6 | 统计页可返回会话、端点、协议层级、IO 速率和专家信息，展示在界面 | 本机样例 pcap API 检查 + 前端手工检查 |
 | AC-7 | 导出接口可下载 `.pcapng`/`.pcap`（可带显示过滤），导出文件可被本机 tshark/capinfos 正常读取 | curl 下载后 `capinfos` 校验 |

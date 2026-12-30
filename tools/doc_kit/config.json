@@ -49,7 +49,27 @@
     "enabled": true
   },
   "flow": {
-    "modules": [],
+    "modules": [
+      {
+        "name": "tshark",
+        "paths": [
+          "server/**",
+          "ui/**",
+          "scripts/**",
+          "bin/**",
+          "Makefile",
+          "manifest.json",
+          "go.mod",
+          "icon.svg",
+          "README.md",
+          "CLAUDE.md",
+          "AGENTS.md",
+          "CHANGELOG.md",
+          ".gitignore"
+        ],
+        "design": "详细设计/tshark/README.md"
+      }
+    ],
     "test_paths": [
       "tests/**",
       "test/**",

@@ -15,7 +15,7 @@
 
 | 编号 | 标题 | 状态 | 模块 | 验收标准 | 文档 |
 | --- | --- | --- | --- | --- | --- |
-| REQ-001 | ffos tshark 抓包分析应用（com.ffos.tshark） | 进行中 | tshark | AC-1～AC-10（manifest/pack、接口列表、实时抓包、丢包统计、过滤、统计、导出、截断解析、运行时缺失降级、文档检查） | [REQ-001-tshark-抓包分析.md](REQ-001-tshark-抓包分析.md) |
+| REQ-001 | ffos tshark 抓包分析应用（com.ffos.tshark） | 已完成 | tshark | AC-1～AC-10（manifest/pack、接口列表、实时抓包、丢包统计、过滤、统计、导出、截断解析、运行时缺失降级、文档检查） | [REQ-001-tshark-抓包分析.md](REQ-001-tshark-抓包分析.md) |
 
 新增需求时复制 `_模板_需求卡.md`，填写后在总表补一行。
 

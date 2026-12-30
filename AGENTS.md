@@ -156,7 +156,7 @@ func newHandler(uiDir string) http.Handler {
 - 版本号位置：`manifest.json` 的 `version`（当前 `0.1.0`）。
 - 更新说明位置：项目根 `CHANGELOG.md`（已创建，含 `0.1.0` 初始条目），按版本倒序记录日期、版本号与变更要点。
 - 一次 git 提交内版本只升一次；只有应用代码或配置修改才升版本；升版本前必须向用户确认。
-- 当前应用标识仍为模板占位：`manifest.json` 的 `id`/`name` 为 `com.example.app`/`Example App`，`go.mod` 模块名为 `example.com/myapp`，`Makefile` 的 `APP_ID` 为 `com.example.app`；确定正式标识后再一并更新。
+- 正式应用标识：`manifest.json` 的 `id`/`name` 为 `com.ffos.tshark`/`Tshark 抓包分析`，`go.mod` 模块名为 `example.com/ffos-tshark`，`Makefile` 的 `APP_ID` 为 `com.ffos.tshark`。
 
 ## 平台执行规范
 
@@ -170,5 +170,5 @@ func newHandler(uiDir string) http.Handler {
 
 - 本地开发/调试数据放 `.ffos-dev/`（已在 `.gitignore`；dev 默认 `.ffos-dev/data`、`.ffos-dev/config`、`.ffos-dev/run/app.sock`）。
 - 系统临时文件用 `/tmp`，不往仓库里放其它临时文件。
-- 构建产物 `bin/*`、`dist/`、`*.opkg` 已在 `.gitignore`，不得提交（`bin/server` 占位脚本按现有约定保留位置）。
+- 构建产物 `bin/*`、`dist/`、`*.opkg` 已在 `.gitignore`，不得提交；`bin/` 目录由 `make build` / `make fetch-tshark` 生成，`bin/server` 不再作为占位脚本入库。
 <!-- doc-kit:conventions end -->

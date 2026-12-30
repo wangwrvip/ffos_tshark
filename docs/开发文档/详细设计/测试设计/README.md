@@ -1,14 +1,14 @@
 # ffos_tshark 测试设计
 
-更新日期：2026-12-03
+更新日期：2026-12-30
 
 ## 分层与目录
 
 测试分三层，各自有固定目录：
 
-- 单元测试：`<单元测试目录>`，按模块拆分，白盒验证函数级行为。
-- 集成测试：`<集成测试目录>`，验证模块间协作与真实环境下的主流程。
-- 上板测试：`<上板测试目录>`，在目标硬件上验证时序、资源与异常恢复。
+- 单元测试：`server/*_test.go`，按模块拆分，白盒验证函数级行为（Go `testing`，仅标准库；桩脚本覆盖命令构造/统计解析/截断解析，不依赖真实 dumpcap 权限）。
+- 集成测试：`server/server_test.go` 的 HTTP 路由测试（`httptest`）与本机真实 tshark 运行时的导入/查询/统计/导出冒烟。
+- 上板测试：真实 ffos 设备上安装 `.opkg`（amd64/arm64）后验证 root 权限实时抓包、丢包统计与界面操作。
 
 ## 编写顺序
 
@@ -20,18 +20,22 @@
 
 | 模块 | 用例文档 | 状态 |
 | --- | --- | --- |
-| <模块名> | <用例文档路径> | <未开始 / 编写中 / 已通过> |
+| tshark | [用例/tshark.md](用例/tshark.md) | 已通过（本机）/ 待上板 |
 
 新增模块时按下面的写法补一行：
 
 ```text
-| <模块名> | <用例文档路径> | <状态> |
+| <模块名> | [用例/<模块>.md](用例/tshark.md) | <状态> |
 ```
 
 ## 通过准则
 
-一个套件通常有多份构建（普通、内存检查、未定义行为检查等），全部构建的用例都通过才算套件通过；出现失败时先确认是否为预期失败。
+- 单元与集成测试：`make test`（`CGO_ENABLED=0 go test ./...`）全部通过。
+- 静态检查：`gofmt -l server` 无输出、`go vet ./server` 通过。
+- 构建与打包：`make build`、`make pack`、`make build-linux-amd64/arm64`、`make pack-linux-amd64/arm64` 全部通过；`ffos-app validate .` 通过。
+- 文档自检：`python3 tools/doc_kit/doc_lint.py` 与 `python3 tools/doc_kit/doc_symbols.py` 无 error。
+- 出现失败时先确认是否预期失败并记录原因，不跳过断言。
 
 ## 执行入口
 
-统一入口为 `<测试入口命令>`，可带参数只跑某一层或某个模块；执行结果与失败日志记录到测试记录文档。
+统一入口为 `make test`（Go 测试）；文档检查 `python3 tools/doc_kit/doc_lint.py`、`python3 tools/doc_kit/doc_symbols.py`；执行结果与失败日志记录到测试记录文档。

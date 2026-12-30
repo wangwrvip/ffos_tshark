@@ -24,9 +24,49 @@
           "file": "scripts/pack-app.sh"
         },
         {
+          "name": "scripts/pack-arch.sh",
+          "type": "file",
+          "file": "scripts/pack-arch.sh"
+        },
+        {
+          "name": "scripts/fetch-tshark.sh",
+          "type": "file",
+          "file": "scripts/fetch-tshark.sh"
+        },
+        {
           "name": "server/main.go",
           "type": "file",
           "file": "server/main.go"
+        },
+        {
+          "name": "server/runtime.go",
+          "type": "file",
+          "file": "server/runtime.go"
+        },
+        {
+          "name": "server/capture.go",
+          "type": "file",
+          "file": "server/capture.go"
+        },
+        {
+          "name": "server/parser.go",
+          "type": "file",
+          "file": "server/parser.go"
+        },
+        {
+          "name": "server/query.go",
+          "type": "file",
+          "file": "server/query.go"
+        },
+        {
+          "name": "server/api.go",
+          "type": "file",
+          "file": "server/api.go"
+        },
+        {
+          "name": "server/pcap.go",
+          "type": "file",
+          "file": "server/pcap.go"
         },
         {
           "name": "ui/index.html",
@@ -39,9 +79,65 @@
           "file": "ui/app.js"
         },
         {
-          "name": "newHandler",
+          "name": "ui/styles.css",
+          "type": "file",
+          "file": "ui/styles.css"
+        },
+        {
+          "name": "Runtime",
+          "type": "regex",
+          "file": "server/runtime.go",
+          "pattern": "type Runtime struct"
+        },
+        {
+          "name": "newRuntime",
           "type": "function",
-          "file": "server/main.go"
+          "file": "server/runtime.go"
+        },
+        {
+          "name": "CaptureConfig",
+          "type": "regex",
+          "file": "server/capture.go",
+          "pattern": "type CaptureConfig struct"
+        },
+        {
+          "name": "captureManager",
+          "type": "regex",
+          "file": "server/capture.go",
+          "pattern": "type captureManager struct"
+        },
+        {
+          "name": "newCaptureManager",
+          "type": "function",
+          "file": "server/capture.go"
+        },
+        {
+          "name": "PacketRow",
+          "type": "regex",
+          "file": "server/capture.go",
+          "pattern": "type PacketRow struct"
+        },
+        {
+          "name": "parseFieldsLine",
+          "type": "function",
+          "file": "server/parser.go"
+        },
+        {
+          "name": "fieldsIndex",
+          "type": "regex",
+          "file": "server/query.go",
+          "pattern": "type fieldsIndex struct"
+        },
+        {
+          "name": "server",
+          "type": "regex",
+          "file": "server/api.go",
+          "pattern": "type server struct"
+        },
+        {
+          "name": "newServer",
+          "type": "function",
+          "file": "server/api.go"
         },
         {
           "name": "main",
@@ -66,6 +162,18 @@
           "pattern": "\"FFOS_APP_PORT\""
         },
         {
+          "name": "FFOS_APP_DATA_DIR",
+          "type": "regex",
+          "file": "server/main.go",
+          "pattern": "\"FFOS_APP_DATA_DIR\""
+        },
+        {
+          "name": "FFOS_APP_CONFIG_DIR",
+          "type": "regex",
+          "file": "server/main.go",
+          "pattern": "\"FFOS_APP_CONFIG_DIR\""
+        },
+        {
           "name": "APP_ID",
           "type": "variable",
           "file": "Makefile"
@@ -76,9 +184,14 @@
       "doc": "AGENTS.md",
       "symbols": [
         {
-          "name": "newHandler",
+          "name": "newRuntime",
           "type": "function",
-          "file": "server/main.go"
+          "file": "server/runtime.go"
+        },
+        {
+          "name": "scripts/fetch-tshark.sh",
+          "type": "file",
+          "file": "scripts/fetch-tshark.sh"
         }
       ]
     }

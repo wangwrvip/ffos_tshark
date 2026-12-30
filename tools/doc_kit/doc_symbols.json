@@ -1,0 +1,86 @@
+{
+  "rules": [
+    {
+      "doc": "CLAUDE.md",
+      "symbols": [
+        {
+          "name": "manifest.json",
+          "type": "file",
+          "file": "manifest.json"
+        },
+        {
+          "name": "go.mod",
+          "type": "file",
+          "file": "go.mod"
+        },
+        {
+          "name": "Makefile",
+          "type": "file",
+          "file": "Makefile"
+        },
+        {
+          "name": "scripts/pack-app.sh",
+          "type": "file",
+          "file": "scripts/pack-app.sh"
+        },
+        {
+          "name": "server/main.go",
+          "type": "file",
+          "file": "server/main.go"
+        },
+        {
+          "name": "ui/index.html",
+          "type": "file",
+          "file": "ui/index.html"
+        },
+        {
+          "name": "ui/app.js",
+          "type": "file",
+          "file": "ui/app.js"
+        },
+        {
+          "name": "newHandler",
+          "type": "function",
+          "file": "server/main.go"
+        },
+        {
+          "name": "main",
+          "type": "function",
+          "file": "server/main.go"
+        },
+        {
+          "name": "defaultPort",
+          "type": "variable",
+          "file": "server/main.go"
+        },
+        {
+          "name": "FFOS_APP_SOCKET",
+          "type": "regex",
+          "file": "server/main.go",
+          "pattern": "\"FFOS_APP_SOCKET\""
+        },
+        {
+          "name": "FFOS_APP_PORT",
+          "type": "regex",
+          "file": "server/main.go",
+          "pattern": "\"FFOS_APP_PORT\""
+        },
+        {
+          "name": "APP_ID",
+          "type": "variable",
+          "file": "Makefile"
+        }
+      ]
+    },
+    {
+      "doc": "AGENTS.md",
+      "symbols": [
+        {
+          "name": "newHandler",
+          "type": "function",
+          "file": "server/main.go"
+        }
+      ]
+    }
+  ]
+}

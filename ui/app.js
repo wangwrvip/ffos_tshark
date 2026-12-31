@@ -17,7 +17,11 @@
     selectedNo: null,
     pollTimer: null,
     eventSource: null,
-    runtimeOk: false
+    runtimeOk: false,
+    fieldsWarned: false,  // 运行时不可用时只提示一次，避免每次输入都打扰
+    hintTimer: null,      // 字段提示防抖定时器
+    hintSeq: 0,           // 提示请求序号，丢弃过期的异步响应
+    lastTitle: ''         // 最近一次通过 Host Bridge 下发的窗口标题（去重用）
   };
 
   function $(id) { return document.getElementById(id); }
@@ -53,6 +57,24 @@
       if (state.sessions[i].id === state.activeId) return state.sessions[i];
     }
     return null;
+  }
+
+  // ===== Host Bridge（ffos 桌面宿主） =====
+  // ffos 桌面 iframe 应用通过 postMessage 与宿主通信：消息必须是对象，必带协议版本 v:1 与 type，
+  // 建议携带 manifest id（appId）便于多窗口定位；未知消息宿主会忽略。应用可独立加载，不依赖宿主。
+  // 参见 ffos/docs/app-dev/guide.md §4 与 web/src/wm/protocol.ts。
+  var HOST_APP_ID = 'com.ffos.tshark';
+  function hostBridgeSend(type, payload) {
+    // 独立加载（非 iframe，window.parent === window）时不发送，避免向自身 postMessage。
+    if (!window.parent || window.parent === window) return;
+    var msg = { type: type, v: 1, appId: HOST_APP_ID };
+    if (payload) {
+      Object.keys(payload).forEach(function (k) { msg[k] = payload[k]; });
+    }
+    try {
+      // 宿主与 iframe 同源；用 '*' 满足指南示例（宿主侧会按 event.source 校验来源）。
+      window.parent.postMessage(msg, '*');
+    } catch (e) { /* 宿主不可用时静默忽略，不影响应用独立运行 */ }
   }
 
   // ===== API（相对路径） =====
@@ -132,7 +154,19 @@
   function loadCaptures() {
     return apiFetch('api/captures').then(function (res) {
       if (!res.ok) return;
+      // 记录刷新前仍在抓包的会话，刷新后转为 stopped/failed 时通过 Host Bridge 发桌面通知。
+      var wasRunning = {};
+      state.sessions.forEach(function (sess) { if (sess.state === 'running') wasRunning[sess.id] = true; });
       state.sessions = (res.data && res.data.captures) || [];
+      state.sessions.forEach(function (sess) {
+        if (wasRunning[sess.id] && sess.state !== 'running') {
+          hostBridgeSend('ffos:notify', {
+            text: sess.state === 'failed'
+              ? ('抓包失败：' + sess.id)
+              : ('抓包已结束：' + sess.id + '（' + sess.packets + ' 包）')
+          });
+        }
+      });
       // 当前会话若已不存在则回退到最后一个。
       if (!state.sessions.some(function (s) { return s.id === state.activeId; })) {
         state.activeId = state.sessions.length ? state.sessions[state.sessions.length - 1].id : null;
@@ -153,6 +187,12 @@
     var running = !!(s && s.state === 'running');
     el.statePill.className = 'pill ' + (running ? 'running' : (s && s.state === 'failed' ? 'dropped' : 'stopped'));
     el.stateText.textContent = running ? '抓包中' : (s ? (s.state === 'failed' ? '失败' : '已停止') : '未抓包');
+    // 通过 Host Bridge 更新窗口标题（变化时才发，避免轮询重复 postMessage）。
+    var title = 'Tshark 抓包分析' + (running ? ' · 抓包中' : (s ? (s.state === 'failed' ? ' · 失败' : ' · 已停止') : ''));
+    if (title !== state.lastTitle) {
+      state.lastTitle = title;
+      hostBridgeSend('ffos:window.setTitle', { title: title });
+    }
     el.startBtn.disabled = !!state.runningId;
     el.stopBtn.disabled = !state.runningId;
     el.recvCount.textContent = s ? String(s.received) : '0';
@@ -164,6 +204,10 @@
     el.lossReceived.textContent = s ? String(s.received) : '0';
     el.exportBtn.disabled = !s || !s.packets;
     el.deleteBtn.disabled = !s;
+    // 环形覆盖提示：后端在 summary 下发 ringOverwritten（序号最小>1 或最大>ringFiles）。
+    var ringOver = !!(s && s.ringOverwritten);
+    el.ringBanner.hidden = !ringOver;
+    if (ringOver) el.ringFileCount.textContent = String(s.files || 0);
     // 缓冲提示联动。
     var b = Number(el.bufferMiB.value) || 0;
     if (b > 0 && b <= 2) {
@@ -171,7 +215,7 @@
       el.bufferNote.textContent = '当前缓冲 ' + b + ' MiB 偏小（默认仅 2 MiB），高速流量下容易丢包；建议至少 16 MiB。';
     } else {
       el.bufferNote.className = 'note';
-      el.bufferNote.textContent = '当前采集缓冲 ' + b + ' MiB；实时丢包数取自 dumpcap -S 统计（Received / Dropped）。';
+      el.bufferNote.textContent = '当前采集缓冲 ' + b + ' MiB；丢包数在抓包结束时按 dumpcap 汇总行统计（Received / Dropped）。';
     }
     // 会话下拉。
     el.sessionSelect.innerHTML = '';
@@ -386,7 +430,7 @@
     });
   }
 
-  // ===== 实时刷新（轮询包列表与状态，400ms） =====
+  // ===== 实时刷新（轮询包列表与状态，700ms） =====
   function startPolling() {
     stopPolling();
     state.pollTimer = setInterval(function () {
@@ -397,6 +441,74 @@
   }
   function stopPolling() {
     if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+  }
+
+  // ===== 字段/协议提示（GET api/fields?q=，来自 tshark -G fields/protocols 缓存） =====
+  // scheduleFieldHints 在显示过滤器聚焦/输入时防抖请求服务端字段/协议索引（带 q 关键词），
+  // 用 hintSeq 丢弃过期响应；运行时不可用时接口返回 200 + warning，此时隐藏提示条并轻提示一次。
+  function scheduleFieldHints() {
+    if (state.hintTimer) clearTimeout(state.hintTimer);
+    state.hintTimer = setTimeout(loadFieldHints, 150);
+  }
+  function loadFieldHints() {
+    var q = el.displayFilter.value.trim();
+    // 空输入时取前 1000 项填充 datalist；有输入时按 q 精确查询前 50 项。
+    var path = 'api/fields?limit=' + (q ? '50' : '1000') + (q ? '&q=' + encodeURIComponent(q) : '');
+    var seq = ++state.hintSeq;
+    apiFetch(path).then(function (res) {
+      if (seq !== state.hintSeq) return; // 丢弃过期响应
+      if (!res.ok || !res.data) { el.filterHints.hidden = true; return; }
+      if (res.data.warning) {
+        // 运行时不可用（200 + warning）：安静降级，只轻提示一次。
+        el.filterHints.hidden = true;
+        if (!state.fieldsWarned) {
+          state.fieldsWarned = true;
+          showToast('字段提示暂不可用：' + res.data.warning);
+        }
+        return;
+      }
+      var fields = res.data.fields || [];
+      var protos = res.data.protocols || [];
+      // 协议名在前、字段名在后，去重后写入 datalist（仅空输入时全量填充）与提示条。
+      var seen = {};
+      var candidates = [];
+      protos.concat(fields).forEach(function (v) {
+        if (typeof v === 'string' && v && !seen[v]) { seen[v] = true; candidates.push(v); }
+      });
+      if (!q) {
+        var dl = el.fieldSuggestions;
+        if (dl) {
+          dl.innerHTML = '';
+          candidates.forEach(function (v) {
+            var o = document.createElement('option');
+            o.value = v;
+            dl.appendChild(o);
+          });
+        }
+        el.filterHints.hidden = true;
+        return;
+      }
+      if (!candidates.length) { el.filterHints.hidden = true; return; }
+      el.filterHints.innerHTML = '';
+      var label = document.createElement('span');
+      label.className = 'hint-label';
+      label.textContent = '字段/协议提示：';
+      el.filterHints.appendChild(label);
+      // 提示条最多展示 12 项，避免占满过滤条。
+      candidates.slice(0, 12).forEach(function (v) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'chip-btn';
+        b.textContent = v;
+        b.addEventListener('click', function () {
+          el.displayFilter.value = v;
+          applyFilter();
+          el.filterHints.hidden = true;
+        });
+        el.filterHints.appendChild(b);
+      });
+      el.filterHints.hidden = false;
+    });
   }
 
   // ===== 显示过滤 =====
@@ -523,6 +635,13 @@
     el.displayFilter.addEventListener('keydown', function (e) {
       if (e.key === 'Enter') applyFilter();
     });
+    // 过滤输入聚焦/输入时加载字段提示并刷新匹配项；失焦后隐藏提示条。
+    el.displayFilter.addEventListener('focus', scheduleFieldHints);
+    el.displayFilter.addEventListener('input', scheduleFieldHints);
+    el.displayFilter.addEventListener('blur', function () {
+      // 延迟隐藏，允许点击提示条中的字段按钮（button 点击发生在 blur 之后）。
+      setTimeout(function () { el.filterHints.hidden = true; }, 150);
+    });
     el.applyFilterBtn.addEventListener('click', applyFilter);
     el.clearFilterBtn.addEventListener('click', clearFilter);
     el.filterChips.addEventListener('click', function (e) {
@@ -564,9 +683,11 @@
       startBtn: $('startBtn'), stopBtn: $('stopBtn'), statsBtn: $('statsBtn'),
       exportBtn: $('exportBtn'), deleteBtn: $('deleteBtn'), openFileBtn: $('openFileBtn'),
       sessionSelect: $('sessionSelect'),
-      displayFilter: $('displayFilter'), applyFilterBtn: $('applyFilterBtn'), clearFilterBtn: $('clearFilterBtn'),
+      displayFilter: $('displayFilter'), fieldSuggestions: $('fieldSuggestions'), filterHints: $('filterHints'),
+      applyFilterBtn: $('applyFilterBtn'), clearFilterBtn: $('clearFilterBtn'),
       filterChips: $('filterChips'),
       lossBanner: $('lossBanner'), lossDropped: $('lossDropped'), lossReceived: $('lossReceived'),
+      ringBanner: $('ringBanner'), ringFileCount: $('ringFileCount'),
       packetCounts: $('packetCounts'), parsedTag: $('parsedTag'),
       packetBody: $('packetBody'), packetEmpty: $('packetEmpty'),
       detailTitle: $('detailTitle'), detailBody: $('detailBody'),

@@ -9,6 +9,8 @@ third_party/
 .doc-kit/
 *.opkg
 app-key.json
+LICENSE.tshark
+LICENSE.wireshark-common
 
 # >>> doc-kit begin >>>
 docs/开发文档/记忆/草稿本.md

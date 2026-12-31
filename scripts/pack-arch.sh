@@ -38,15 +38,23 @@ if [ ! -d "${BIN_DIR}/lib" ] || [ ! -d "${BIN_DIR}/share/wireshark" ]; then
   echo "错误：${BIN_DIR} 缺少 lib/ 或 share/wireshark/，请先执行 make build-linux-${ARCH}" >&2
   exit 1
 fi
+for lic in LICENSE.tshark LICENSE.wireshark-common; do
+  if [ ! -f "${BIN_DIR}/${lic}" ]; then
+    echo "错误：${BIN_DIR} 缺少 ${lic}，请先执行 make build-linux-${ARCH}" >&2
+    exit 1
+  fi
+done
 
 rm -rf "${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/lib" "${STAGE_DIR}/share"
 # 暂存目录同样只保留运行时白名单（pack-app.sh 会再按白名单筛选一次）：
 # manifest.json、icon.svg、ui/、app-key.json（若存在）、bin/{server,tshark,dumpcap,capinfos,mergecap}、
-# lib/、share/wireshark/。
+# lib/、share/wireshark/、LICENSE.tshark、LICENSE.wireshark-common。
 cp "${ROOT_DIR}/manifest.json" "${ROOT_DIR}/icon.svg" "${STAGE_DIR}/"
 cp -R "${ROOT_DIR}/ui" "${STAGE_DIR}/ui"
 if [ -f "${ROOT_DIR}/app-key.json" ]; then cp "${ROOT_DIR}/app-key.json" "${STAGE_DIR}/"; fi
+cp "${BIN_DIR}/LICENSE.tshark" "${STAGE_DIR}/LICENSE.tshark"
+cp "${BIN_DIR}/LICENSE.wireshark-common" "${STAGE_DIR}/LICENSE.wireshark-common"
 cp "${BIN_DIR}/bin/server" "${STAGE_DIR}/bin/server"
 for f in tshark dumpcap capinfos mergecap; do
   cp "${BIN_DIR}/bin/${f}" "${STAGE_DIR}/bin/${f}"

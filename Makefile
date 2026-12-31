@@ -27,6 +27,8 @@ build:
 	cp "$(TSHARK_DIR)/bin/capinfos" bin/capinfos
 	cp "$(TSHARK_DIR)/bin/mergecap" bin/mergecap
 	chmod 0755 bin/tshark bin/dumpcap bin/capinfos bin/mergecap
+	cp "$(TSHARK_DIR)/LICENSE.tshark" LICENSE.tshark
+	cp "$(TSHARK_DIR)/LICENSE.wireshark-common" LICENSE.wireshark-common
 	@rm -rf lib share/wireshark && mkdir -p lib share/wireshark
 	cp -RL "$(TSHARK_DIR)/lib/." lib/
 	cp -RL "$(TSHARK_DIR)/share/wireshark/." share/wireshark/
@@ -60,6 +62,8 @@ build-arch:
 	cp "third_party/tshark/v$(TSHARK_VERSION)/linux-$(ARCH)/bin/capinfos" build/linux-$(ARCH)/bin/capinfos
 	cp "third_party/tshark/v$(TSHARK_VERSION)/linux-$(ARCH)/bin/mergecap" build/linux-$(ARCH)/bin/mergecap
 	chmod 0755 build/linux-$(ARCH)/bin/*
+	cp "third_party/tshark/v$(TSHARK_VERSION)/linux-$(ARCH)/LICENSE.tshark" build/linux-$(ARCH)/LICENSE.tshark
+	cp "third_party/tshark/v$(TSHARK_VERSION)/linux-$(ARCH)/LICENSE.wireshark-common" build/linux-$(ARCH)/LICENSE.wireshark-common
 	cp -RL "third_party/tshark/v$(TSHARK_VERSION)/linux-$(ARCH)/lib/." build/linux-$(ARCH)/lib/
 	cp -RL "third_party/tshark/v$(TSHARK_VERSION)/linux-$(ARCH)/share/wireshark/." build/linux-$(ARCH)/share/wireshark/
 

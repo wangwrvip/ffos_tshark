@@ -28,7 +28,7 @@
 
   <div class="filterbar" aria-label="显示过滤器">
     <span class="filter-label">显示过滤 -Y</span>
-    <input id="displayFilter" type="text" placeholder="应用显示过滤器… 如 tcp、udp、http、tcp.port==80、ip.addr==192.168.1.10" spellcheck="false" autocomplete="off" aria-label="显示过滤器">
+    <input id="displayFilter" type="text" placeholder="应用显示过滤器… 如 tcp、udp、http、tcp.port==80、ip.addr==192.168.1.10" spellcheck="false" autocomplete="off" aria-label="显示过滤器" list="fieldSuggestions">
     <div class="chips" id="filterChips">
       <button class="chip-btn" type="button" data-filter="tcp">tcp</button>
       <button class="chip-btn" type="button" data-filter="udp">udp</button>
@@ -37,10 +37,17 @@
       <button class="chip-btn" type="button" data-filter="tls">tls</button>
       <button class="chip-btn" type="button" data-filter="icmp">icmp</button>
     </div>
+    <!-- 字段/协议提示（来自 GET api/fields，运行时不可用时优雅降级为隐藏） -->
+    <datalist id="fieldSuggestions"></datalist>
+    <div class="filter-hints" id="filterHints" hidden aria-label="字段与协议提示"></div>
   </div>
 
   <div class="loss-banner" id="lossBanner" hidden>
-    <span>检测到丢包：<strong id="lossDropped">0</strong> / <strong id="lossReceived">0</strong> 包（dumpcap -S 统计）。可增大采集缓冲 -B、缩小捕获过滤范围，或降低采集速率。</span>
+    <span>检测到丢包：<strong id="lossDropped">0</strong> / <strong id="lossReceived">0</strong> 包（抓包结束时 dumpcap 汇总统计）。可增大采集缓冲 -B、缩小捕获过滤范围，或降低采集速率。</span>
+  </div>
+
+  <div class="loss-banner ring-banner" id="ringBanner" hidden>
+    <span>环形文件已发生覆盖：<strong>最早数据可能已被覆盖</strong>，当前目录仅保留最近 <strong id="ringFileCount">0</strong> 个采集文件。如需完整数据请增大单文件上限/环形文件数，或降低采集速率。</span>
   </div>
 
   <main class="main">
@@ -145,7 +152,7 @@
           <span class="hint">个</span>
         </div>
       </div>
-      <div class="note" id="bufferNote">默认 dumpcap 缓冲仅 2 MiB，易丢包；建议放大到 16 MiB 以上。实时丢包数取自 dumpcap -S 统计。</div>
+      <div class="note" id="bufferNote">默认 dumpcap 缓冲仅 2 MiB，易丢包；建议放大到 16 MiB 以上。丢包数在抓包结束时按 dumpcap 汇总行统计。</div>
       <div class="actions">
         <button class="btn" id="settingsCancel" type="button">取消</button>
         <button class="btn primary" id="settingsStart" type="button">开始抓包</button>

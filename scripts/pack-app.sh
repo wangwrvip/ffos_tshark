@@ -2,7 +2,8 @@
 # 只打包运行时白名单：manifest.json、manifest.icon 指向的图标、可选 app-key.json、
 # ui/（存在时）、服务应用 manifest.service.command[0]，以及本应用扩展运行时：
 # bin/tshark、bin/dumpcap、bin/capinfos、bin/mergecap、lib/（依赖库）、
-# share/wireshark/（协议数据）。源码、文档、工具、测试、构建脚本与本地文件不会进入
+# share/wireshark/（协议数据）、LICENSE.tshark 与 LICENSE.wireshark-common（GPL 许可说明）。
+# 源码、文档、工具、测试、构建脚本与本地文件不会进入
 # 安装包。依赖 python3 解析 manifest.json。
 # 用法：scripts/pack-app.sh <app-dir> <output.opkg>
 # 退出码：0 成功；1 参数错误、清单/必需文件缺失、路径非法或打包失败。
@@ -12,6 +13,8 @@ set -euo pipefail
 # bin/ 下的 4 个可执行文件必须存在且可执行；lib/ 与 share/wireshark/ 为随包依赖。
 EXTRA_RUNTIME_BINS=(bin/tshark bin/dumpcap bin/capinfos bin/mergecap)
 EXTRA_RUNTIME_DIRS=(lib share/wireshark)
+# wireshark 为 GPL-2.0-or-later：随包携带许可与版权说明（由 fetch-tshark.sh 下载到 third_party）。
+EXTRA_RUNTIME_LICENSES=(LICENSE.tshark LICENSE.wireshark-common)
 
 if [ "$#" -ne 2 ]; then
   echo "用法：$0 <app-dir> <output.opkg>" >&2
@@ -111,7 +114,7 @@ if [ -n "$SERVICE_EXEC" ]; then
   fi
 fi
 
-# 校验扩展运行时：4 个可执行文件必须存在且可执行；lib/ 与 share/wireshark/ 必须存在。
+# 校验扩展运行时：4 个可执行文件必须存在且可执行；lib/、share/wireshark/ 与许可文件必须存在。
 for extra in "${EXTRA_RUNTIME_BINS[@]}"; do
   if [ ! -x "$APP_DIR/$extra" ]; then
     echo "错误：$extra 不存在或不可执行，请先执行 make fetch-tshark && make build" >&2
@@ -121,6 +124,12 @@ done
 for extra_dir in "${EXTRA_RUNTIME_DIRS[@]}"; do
   if [ ! -d "$APP_DIR/$extra_dir" ]; then
     echo "错误：缺少扩展运行时目录 $extra_dir，请先执行 make fetch-tshark && make build" >&2
+    exit 1
+  fi
+done
+for lic in "${EXTRA_RUNTIME_LICENSES[@]}"; do
+  if [ ! -f "$APP_DIR/$lic" ]; then
+    echo "错误：缺少许可文件 $lic，请先执行 make fetch-tshark && make build" >&2
     exit 1
   fi
 done
@@ -165,6 +174,9 @@ OUT_ABS="$(cd "$OUT_DIR" && pwd)/$(basename "$OUTPUT")"
   done
   for extra_dir in "${EXTRA_RUNTIME_DIRS[@]}"; do
     add_entry "$extra_dir"
+  done
+  for lic in "${EXTRA_RUNTIME_LICENSES[@]}"; do
+    add_entry "$lic"
   done
   # 白名单内再排除开发/测试残留：依赖目录、构建输出、旧包、测试脚本与系统垃圾文件。
   tar -czf "$OUT_ABS" \

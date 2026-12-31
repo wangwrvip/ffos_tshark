@@ -108,7 +108,8 @@ case "$mode" in
     exit 0 ;;
 esac
 `
-	// 桩 dumpcap：-D -M 输出接口列表；-d -f 校验 BPF；-i 抓包输出 -S 统计并生成 pcapng。
+	// 桩 dumpcap：-D -M 输出接口列表；-d -f 校验 BPF；-i 抓包生成 pcapng，退出时在 stderr 输出
+	// received/dropped 汇总行（不输出 -S 统计行）。
 	dumpcap := `#!/bin/sh
 # 桩 dumpcap
 args="$*"
@@ -477,4 +478,57 @@ func TestLoadHistoryCaptures(t *testing.T) {
 	}
 	// 清理 continue 的另一个历史目录，避免与 t.TempDir 清理顺序冲突。
 	_ = os.RemoveAll(filepath.Join(capturesRoot, "c-003"))
+}
+
+// TestRingOverwrittenDetection 验证环形文件覆盖判据：文件名序号最小值 > 1（最旧文件已被删）
+// 或序号最大值 > ringFiles（写满 N 个后出现第 N+1 个）判定为已覆盖；单文件/导入文件不误判。
+func TestRingOverwrittenDetection(t *testing.T) {
+	cases := []struct {
+		name      string
+		files     []string
+		ringFiles int
+		want      bool
+	}{
+		{"单文件不覆盖", []string{"/x/capture.pcapng"}, 4, false},
+		{"导入文件不覆盖", []string{"/x/capture.pcap"}, 4, false},
+		{"未写满不覆盖", []string{"/x/capture_00001_20261231.pcapng", "/x/capture_00002_20261231.pcapng"}, 4, false},
+		{"恰好写满不覆盖", []string{"/x/capture_00001_a.pcapng", "/x/capture_00002_a.pcapng", "/x/capture_00003_a.pcapng", "/x/capture_00004_a.pcapng"}, 4, false},
+		{"出现第 N+1 个文件已覆盖", []string{"/x/capture_00001_a.pcapng", "/x/capture_00002_a.pcapng", "/x/capture_00003_a.pcapng", "/x/capture_00004_a.pcapng", "/x/capture_00005_a.pcapng"}, 4, true},
+		{"最旧文件已被删除（最小序号>1）", []string{"/x/capture_00002_a.pcapng", "/x/capture_00003_a.pcapng"}, 4, true},
+		{"历史会话无配置按文件名序列判断", []string{"/x/capture_00002_a.pcapng"}, 0, true},
+		{"历史会话单文件不误判", []string{"/x/capture_00001_a.pcapng"}, 0, false},
+	}
+	for _, tc := range cases {
+		if got := ringOverwritten(tc.files, tc.ringFiles); got != tc.want {
+			t.Fatalf("%s: ringOverwritten=%v want %v", tc.name, got, tc.want)
+		}
+	}
+	// 非环形命名文件被忽略，不产生误判。
+	if got := ringOverwritten([]string{"/x/capture.pcap"}, 1); got {
+		t.Fatalf("capture.pcap should not be treated as ring overwritten")
+	}
+}
+
+// TestSummaryRingOverwritten 验证会话摘要通过接口下发 ringOverwritten 标记：
+// 环形文件出现第 N+1 个（模拟 dumpcap files:N 覆盖）时为 true，普通单文件会话为 false。
+func TestSummaryRingOverwritten(t *testing.T) {
+	srv, _ := newTestServer(t, true)
+	cap := &Capture{ID: "c-ring", Config: CaptureConfig{Interface: "lo", RingFiles: 4}, State: CaptureStateStopped,
+		Dir: t.TempDir(), stoppedCh: make(chan struct{})}
+	for _, n := range []string{"00001", "00002", "00003", "00004", "00005"} {
+		_ = os.WriteFile(filepath.Join(cap.Dir, "capture_"+n+"_20261231.pcapng"), []byte("x"), 0o600)
+	}
+	srv.mgr.mu.Lock()
+	srv.mgr.captures[cap.ID] = cap
+	srv.mgr.order = append(srv.mgr.order, cap.ID)
+	srv.mgr.mu.Unlock()
+	sum := srv.mgr.summary(cap)
+	if !sum.RingOverwritten {
+		t.Fatalf("summary ringOverwritten = false, want true for 5 ring files with ringFiles=4")
+	}
+	// 接口 GET /api/captures/{id} 返回相同标记。
+	w, body := doJSON(t, srv.Handler(), http.MethodGet, "/api/captures/"+cap.ID, "")
+	if w.Code != http.StatusOK || body["ringOverwritten"] != true {
+		t.Fatalf("api summary = %d %+v", w.Code, body)
+	}
 }

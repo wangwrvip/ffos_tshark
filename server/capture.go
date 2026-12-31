@@ -53,12 +53,10 @@ type Capture struct {
 	ID        string
 	Config    CaptureConfig
 	State     string
-	Dir       string   // 采集目录（$FFOS_APP_DATA_DIR/captures/<id>/）
-	History   bool     // 历史会话：服务重启时从 captures/ 扫描恢复，首次查看包列表时惰性解析
-	Files     []string // 当前采集文件列表（按文件名排序）
-	FileSize  int64    // 采集目录内当前文件总字节数
-	Received  int64    // dumpcap -S 统计的 Received（累计）
-	Dropped   int64    // dumpcap -S 统计的 Dropped（累计）
+	Dir       string // 采集目录（$FFOS_APP_DATA_DIR/captures/<id>/）
+	History   bool   // 历史会话：服务重启时从 captures/ 扫描恢复，首次查看包列表时惰性解析
+	Received  int64  // 抓包结束时 dumpcap 汇总行解析的 Received（累计）
+	Dropped   int64  // 抓包结束时 dumpcap 汇总行解析的 Dropped（累计）
 	StartedAt time.Time
 	StoppedAt time.Time
 
@@ -73,7 +71,7 @@ type Capture struct {
 	historyParsed bool // 历史会话是否已触发过惰性解析
 	stoppedCh     chan struct{}
 	parseDone     chan struct{} // 后台增量解析循环结束信号（无循环的会话创建时即关闭）
-	statsCh       chan string   // dumpcap -S 输出行
+	statsCh       chan string   // dumpcap stdout 进度行（当前不传 -S，仅兼容解析统计行）
 }
 
 // captureManager 管理全部抓包会话（内存态；启动时扫描 captures/ 下的历史目录登记为历史会话）。
@@ -394,7 +392,7 @@ func isSignalExit(err error) bool {
 	return ws.Signaled()
 }
 
-// statsLineRe 匹配 dumpcap -S -M 输出行：字段以制表符分隔，第 2、3 列为 Recevied/Dropped。
+// statsLineRe 匹配 dumpcap -S -M 输出行（历史遗留格式）：字段以制表符分隔，第 2、3 列为 Received/Dropped。
 // 例：`enp2s0\t\t\t0\t192.168.50.33\tnetwork\t` 或 `lo\t100\t3`。
 var statsLineRe = regexp.MustCompile(`^(.+?)[\t ]+(\d+)[\t ]+(\d+)`)
 
@@ -431,8 +429,9 @@ func applySummaryLines(cap *Capture, stderr string) {
 	cap.mu.Unlock()
 }
 
-// applyStatsLine 解析一行 -S 统计并累加。dumpcap 每秒输出一次累计值（按接口），
-// 这里取全接口累计最大值：多接口同时抓包时避免重复累加同一秒的多个接口行。
+// applyStatsLine 兼容解析一行 dumpcap 统计输出并累加（当前抓包不传 -S，改用退出汇总行
+// applySummaryLines；本函数仅保留对历史/pcap 进度行的防御性解析，不依赖其输出）。
+// dumpcap -S 会每秒输出一次累计值（按接口），这里取全接口累计最大值。
 func (m *captureManager) applyStatsLine(cap *Capture, line string) {
 	// 机器可读模式字段：<iface>\t<received>\t<dropped>（也可能带额外列）。
 	fields := strings.Split(line, "\t")
@@ -606,6 +605,54 @@ func (m *captureManager) captureFiles(cap *Capture) []string {
 	return files
 }
 
+// ringFileSeqRe 匹配 dumpcap 环形采集文件名中的序号：capture_00001_<时间戳>.pcapng。
+// 环形模式下 dumpcap 写满一个文件后递增序号新建下一个，超过 files:N 时删除最旧文件，
+// 因此文件序号连续单调递增；序号最小值大于 1 或最大值超过 ringFiles 即说明最旧文件已被覆盖。
+var ringFileSeqRe = regexp.MustCompile(`^capture_(\d+)(?:_|\.)`)
+
+// ringFileSeqs 从采集文件路径中提取 dumpcap 环形序号（非符合命名模式的文件忽略）。
+// 参数 files 为 captureFiles 返回的完整路径列表；返回按出现顺序解析出的序号切片。
+func ringFileSeqs(files []string) []int {
+	var seqs []int
+	for _, f := range files {
+		m := ringFileSeqRe.FindStringSubmatch(filepath.Base(f))
+		if m == nil {
+			continue
+		}
+		if n, err := strconv.Atoi(m[1]); err == nil {
+			seqs = append(seqs, n)
+		}
+	}
+	return seqs
+}
+
+// ringOverwritten 判断环形采集是否已经发生覆盖（最早数据可能已丢失）。
+// 判据（与 dumpcap -b files:N 的“写满 N 个后删除最旧文件继续递增序号”行为一致）：
+//   - 文件序号最小值 > 1（最旧文件已被删除，如 captures 目录里只剩 capture_00002..）；
+//   - 已知 ringFiles（>0）且最大序号 > ringFiles（第 N+1 个文件出现后已有文件被覆盖）；
+//
+// 无序号文件（如导入的 capture.pcap、单文件 capture.pcapng）不会误判为覆盖。
+// 参数 files 为当前采集文件列表，ringFiles 为该会话配置的环形文件数（历史会话为 0）。
+func ringOverwritten(files []string, ringFiles int) bool {
+	seqs := ringFileSeqs(files)
+	if len(seqs) == 0 {
+		return false
+	}
+	minSeq, maxSeq := seqs[0], seqs[0]
+	for _, n := range seqs[1:] {
+		if n < minSeq {
+			minSeq = n
+		}
+		if n > maxSeq {
+			maxSeq = n
+		}
+	}
+	if minSeq > 1 {
+		return true
+	}
+	return ringFiles > 0 && maxSeq > ringFiles
+}
+
 // dirSize 统计会话目录内抓包文件总字节数。
 func (m *captureManager) dirSize(cap *Capture) int64 {
 	var total int64
@@ -619,22 +666,23 @@ func (m *captureManager) dirSize(cap *Capture) int64 {
 
 // snapshot 返回会话的只读摘要（供 API/列表使用）。
 type CaptureSummary struct {
-	ID           string        `json:"id"`
-	Title        string        `json:"title"`
-	Interface    string        `json:"interface"`
-	Filter       string        `json:"filter"`
-	State        string        `json:"state"`
-	History      bool          `json:"history,omitempty"`
-	Received     int64         `json:"received"`
-	Dropped      int64         `json:"dropped"`
-	Packets      int           `json:"packets"`
-	Files        int           `json:"files"`
-	SizeBytes    int64         `json:"sizeBytes"`
-	StartedAt    string        `json:"startedAt"`
-	StoppedAt    string        `json:"stoppedAt,omitempty"`
-	Error        string        `json:"error,omitempty"`
-	Config       CaptureConfig `json:"config"`
-	ParseThrough int           `json:"parsedThroughPacket"`
+	ID              string        `json:"id"`
+	Title           string        `json:"title"`
+	Interface       string        `json:"interface"`
+	Filter          string        `json:"filter"`
+	State           string        `json:"state"`
+	History         bool          `json:"history,omitempty"`
+	Received        int64         `json:"received"`
+	Dropped         int64         `json:"dropped"`
+	Packets         int           `json:"packets"`
+	Files           int           `json:"files"`
+	SizeBytes       int64         `json:"sizeBytes"`
+	StartedAt       string        `json:"startedAt"`
+	StoppedAt       string        `json:"stoppedAt,omitempty"`
+	Error           string        `json:"error,omitempty"`
+	Config          CaptureConfig `json:"config"`
+	ParseThrough    int           `json:"parsedThroughPacket"`
+	RingOverwritten bool          `json:"ringOverwritten"`
 }
 
 // summary 生成会话摘要（加锁读取字段）。
@@ -648,21 +696,22 @@ func (m *captureManager) summary(cap *Capture) CaptureSummary {
 		title = "历史会话"
 	}
 	s := CaptureSummary{
-		ID:           cap.ID,
-		Title:        title,
-		Interface:    cap.Config.Interface,
-		Filter:       cap.Config.Filter,
-		State:        cap.State,
-		History:      cap.History,
-		Received:     cap.Received,
-		Dropped:      cap.Dropped,
-		Packets:      len(cap.packets),
-		Files:        len(files),
-		SizeBytes:    m.dirSize(cap),
-		StartedAt:    cap.StartedAt.Format(time.RFC3339),
-		Config:       cap.Config,
-		ParseThrough: cap.lastPacket,
-		Error:        cap.lastErr,
+		ID:              cap.ID,
+		Title:           title,
+		Interface:       cap.Config.Interface,
+		Filter:          cap.Config.Filter,
+		State:           cap.State,
+		History:         cap.History,
+		Received:        cap.Received,
+		Dropped:         cap.Dropped,
+		Packets:         len(cap.packets),
+		Files:           len(files),
+		SizeBytes:       m.dirSize(cap),
+		StartedAt:       cap.StartedAt.Format(time.RFC3339),
+		Config:          cap.Config,
+		ParseThrough:    cap.lastPacket,
+		Error:           cap.lastErr,
+		RingOverwritten: ringOverwritten(files, cap.Config.RingFiles),
 	}
 	if !cap.StoppedAt.IsZero() {
 		s.StoppedAt = cap.StoppedAt.Format(time.RFC3339)

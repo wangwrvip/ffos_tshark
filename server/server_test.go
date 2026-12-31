@@ -359,3 +359,122 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
 	}
 	t.Fatalf("condition not met within %s", timeout)
 }
+
+// TestDeleteCapture 验证 DELETE /api/captures/{id}：删除内存会话与采集目录，
+// 不存在时返回 404 NOT_FOUND；已停止/导入会话都能删除。
+func TestDeleteCapture(t *testing.T) {
+	srv, _ := newTestServer(t, true)
+	cap, err := srv.mgr.importFile("sample.pcap", strings.NewReader("pcapdata"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 目录与文件存在。
+	if _, err := os.Stat(cap.Dir); err != nil {
+		t.Fatalf("capture dir missing before delete: %v", err)
+	}
+	w, _ := doJSON(t, srv.Handler(), http.MethodDelete, "/api/captures/"+cap.ID, "")
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("delete = %d %s", w.Code, w.Body.String())
+	}
+	if _, ok := srv.mgr.get(cap.ID); ok {
+		t.Fatalf("capture still in manager after delete")
+	}
+	if _, err := os.Stat(cap.Dir); !os.IsNotExist(err) {
+		t.Fatalf("capture dir still exists after delete: %v", err)
+	}
+	// 再删一次/删不存在：404 NOT_FOUND。
+	w2, body2 := doJSON(t, srv.Handler(), http.MethodDelete, "/api/captures/"+cap.ID, "")
+	if w2.Code != http.StatusNotFound {
+		t.Fatalf("delete missing = %d %+v", w2.Code, body2)
+	}
+	if errObj, _ := body2["error"].(map[string]any); errObj["code"] != "NOT_FOUND" {
+		t.Fatalf("error code = %+v", body2)
+	}
+	// 删除后 list 不再包含该会话。
+	_, listBody := doJSON(t, srv.Handler(), http.MethodGet, "/api/captures", "")
+	if caps, _ := listBody["captures"].([]any); len(caps) != 0 {
+		t.Fatalf("list after delete = %+v", listBody)
+	}
+}
+
+// TestDeleteRunningCapture 验证运行中的会话可删除：先停止 dumpcap、等解析循环退出，
+// 再删除目录，不残留目录。
+func TestDeleteRunningCapture(t *testing.T) {
+	srv, _ := newTestServer(t, true)
+	w, body := doJSON(t, srv.Handler(), http.MethodPost, "/api/captures", `{"interface":"lo"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("start = %d %s", w.Code, w.Body.String())
+	}
+	id, _ := body["captureId"].(string)
+	c, _ := srv.mgr.get(id)
+	dir := c.Dir
+	wd, _ := doJSON(t, srv.Handler(), http.MethodDelete, "/api/captures/"+id, "")
+	if wd.Code != http.StatusNoContent {
+		t.Fatalf("delete running = %d %s", wd.Code, wd.Body.String())
+	}
+	if _, ok := srv.mgr.get(id); ok {
+		t.Fatalf("running capture still in manager")
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("running capture dir still exists: %v", err)
+	}
+}
+
+// TestLoadHistoryCaptures 验证重启后扫描 captures/ 遗留目录：作为历史会话列出、
+// 编号顺延不重号、首次查看包列表触发惰性解析、可删除。
+func TestLoadHistoryCaptures(t *testing.T) {
+	srv, _ := newTestServer(t, true)
+	// 在数据目录 captures/ 下预先放两个遗留目录（模拟上次运行留下的采集文件）。
+	capturesRoot := filepath.Join(srv.mgr.dataDir, "captures")
+	for _, id := range []string{"c-001", "c-003"} {
+		dir := filepath.Join(capturesRoot, id)
+		_ = os.MkdirAll(dir, 0o700)
+		_ = os.WriteFile(filepath.Join(dir, "capture_00001_20261230.pcapng"), []byte("stub pcapng"), 0o600)
+	}
+	// 模拟服务重启：用同一数据目录重新创建会话管理器并扫描历史。
+	mgr2 := newCaptureManager(srv.rt, srv.mgr.dataDir)
+	list := mgr2.list()
+	if len(list) != 2 || list[0].ID != "c-001" || list[1].ID != "c-003" {
+		t.Fatalf("history list = %+v", list)
+	}
+	if !list[0].History || !list[1].History {
+		t.Fatalf("history flag not set: %+v", list)
+	}
+	if mgr2.nextID != 3 {
+		t.Fatalf("nextID = %d, want 3 (avoid reusing history ids)", mgr2.nextID)
+	}
+	sum := mgr2.summary(list[0])
+	if sum.State != CaptureStateStopped || !sum.History || sum.Title != "历史会话" || sum.Files != 1 {
+		t.Fatalf("history summary = %+v", sum)
+	}
+	// 历史会话查看包列表：首次触发惰性解析（桩 tshark 返回 2 包），再次查询不重复解析。
+	t.Setenv("STUB_TSHARK_MODE", "fields")
+	rows, total, _, err := mgr2.getPackets(list[0], "", 0, 10)
+	if err != nil || total != 2 || len(rows) != 2 {
+		t.Fatalf("history packets = %+v total=%d err=%v", rows, total, err)
+	}
+	rows2, total2, _, _ := mgr2.getPackets(list[0], "", 0, 10)
+	if total2 != 2 || len(rows2) != 2 {
+		t.Fatalf("history second query = %+v total=%d", rows2, total2)
+	}
+	// 删除历史会话：目录与文件被删除，且列表只剩另一个历史会话。
+	if err := mgr2.remove(list[0].ID); err != nil {
+		t.Fatalf("remove history = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(capturesRoot, "c-001")); !os.IsNotExist(err) {
+		t.Fatalf("history dir still exists after remove: %v", err)
+	}
+	if rest := mgr2.list(); len(rest) != 1 || rest[0].ID != "c-003" {
+		t.Fatalf("history list after remove = %+v", rest)
+	}
+	// 新会话编号从 4 开始（不覆盖历史目录 c-003）。
+	newCap, err := mgr2.importFile("new.pcap", strings.NewReader("pcap"))
+	if err != nil {
+		t.Fatalf("import after history load = %v", err)
+	}
+	if newCap.ID != "c-004" {
+		t.Fatalf("new capture id = %s, want c-004", newCap.ID)
+	}
+	// 清理 continue 的另一个历史目录，避免与 t.TempDir 清理顺序冲突。
+	_ = os.RemoveAll(filepath.Join(capturesRoot, "c-003"))
+}

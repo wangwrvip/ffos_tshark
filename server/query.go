@@ -98,6 +98,7 @@ func (m *captureManager) listFiles(cap *Capture) []string {
 
 // getPackets 返回包列表（支持显示过滤器与分页）。
 // 无过滤器时直接读取内存增量缓存；有过滤器时在采集文件上执行 tshark -Y 精确过滤。
+// 历史会话首次查询时触发一次惰性解析（ensureHistoryParsed），把采集文件读入内存缓存。
 // 返回 packets 切片、过滤后总数 total、已解析到第几包 parsedThrough。
 func (m *captureManager) getPackets(cap *Capture, filter string, offset, limit int) ([]PacketRow, int, int, error) {
 	if offset < 0 {
@@ -112,6 +113,8 @@ func (m *captureManager) getPackets(cap *Capture, filter string, offset, limit i
 			return nil, 0, 0, fmt.Errorf("%w: %v", errInvalidFilter, err)
 		}
 	}
+	// 历史会话（服务重启后扫描到的目录）没有内存缓存：首次查看时解析一次。
+	m.ensureHistoryParsed(cap)
 
 	cap.mu.Lock()
 	mem := cap.packets
@@ -470,8 +473,11 @@ func (m *captureManager) importFile(filename string, r io.Reader) (*Capture, err
 		StartedAt: time.Now(),
 		StoppedAt: time.Now(),
 		stoppedCh: make(chan struct{}),
+		parseDone: make(chan struct{}),
 	}
 	close(cap.stoppedCh)
+	// 离线会话没有后台解析循环：parseDone 创建即关闭，使 remove() 的等待逻辑一致。
+	close(cap.parseDone)
 	m.mu.Lock()
 	m.captures[id] = cap
 	m.order = append(m.order, id)

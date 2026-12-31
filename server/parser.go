@@ -78,20 +78,44 @@ func (m *captureManager) sortCaptureFiles(cap *Capture) []string {
 }
 
 // parseLoop 是会话的后台增量解析循环：每 parseInterval 读取新写入的完整包。
-// 解析为异步、只读，不阻塞 dumpcap 采集进程。
+// 解析为异步、只读，不阻塞 dumpcap 采集进程。退出时关闭 parseDone，供 remove()
+// 确认解析循环已结束（删除目录前必须等待，避免解析子进程与删除竞争）。
 func (m *captureManager) parseLoop(cap *Capture) {
+	defer close(cap.parseDone)
 	ticker := time.NewTicker(parseInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-cap.stoppedCh:
-			// 停止后再做一次最终解析，关闭时数据完整。
-			m.parseOnce(cap)
+			// 停止后再做一次最终解析，关闭时数据完整；正在删除时跳过，避免与删目录竞争。
+			cap.mu.Lock()
+			removing := cap.removing
+			cap.mu.Unlock()
+			if !removing {
+				m.parseOnce(cap)
+			}
 			return
 		case <-ticker.C:
 			m.parseOnce(cap)
 		}
 	}
+}
+
+// ensureHistoryParsed 对历史会话做一次惰性解析（首次查看包列表时触发）。
+// 历史会话只保留采集目录，服务重启后包列表为空；首次查询时读文件解析并缓存。
+// 多个并发首次请求只会解析一次（historyParsed 标志在锁内检查）；删除中的会话跳过。
+func (m *captureManager) ensureHistoryParsed(cap *Capture) {
+	if !cap.History {
+		return
+	}
+	cap.mu.Lock()
+	if cap.historyParsed || cap.removing {
+		cap.mu.Unlock()
+		return
+	}
+	cap.historyParsed = true
+	cap.mu.Unlock()
+	m.parseOnce(cap)
 }
 
 // fileParseState 记录单个采集文件的已解析进度。
@@ -107,7 +131,16 @@ type fileParseState struct {
 // 2. 每个文件用 tshark -r <file> [-Y "frame.number > 已解析数"] 读取新增完整包；
 // 3. 文件尾部未完整时 tshark 会报 cut short（退出码 2），但已完整包先输出：忽略该错误；
 // 4. 解析结果追加到内存环形缓存（超过 maxInMemoryPackets 丢弃最旧）。
+// 同一会话的 parseOnce 通过 parseMu 串行执行；正在删除（removing）时直接返回。
 func (m *captureManager) parseOnce(cap *Capture) {
+	cap.parseMu.Lock()
+	defer cap.parseMu.Unlock()
+	cap.mu.Lock()
+	if cap.removing {
+		cap.mu.Unlock()
+		return
+	}
+	cap.mu.Unlock()
 	files := m.sortCaptureFiles(cap)
 	if len(files) == 0 {
 		return

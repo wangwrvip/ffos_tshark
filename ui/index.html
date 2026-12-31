@@ -21,6 +21,7 @@
       <button class="btn danger" id="stopBtn" type="button" disabled>停止</button>
       <button class="btn" id="statsBtn" type="button">统计</button>
       <button class="btn" id="exportBtn" type="button" disabled>导出</button>
+      <button class="btn danger" id="deleteBtn" type="button" disabled>删除</button>
       <button class="btn" id="openFileBtn" type="button">打开文件</button>
     </div>
   </header>
@@ -186,6 +187,19 @@
       <div class="actions">
         <button class="btn" id="exportCancel" type="button">取消</button>
         <button class="btn primary" id="exportConfirm" type="button">导出</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 删除确认弹窗（宿主 sandbox 禁用 alert/confirm，使用应用内弹窗） -->
+  <div class="overlay" id="deleteOverlay" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="deleteTitle">
+      <h3 id="deleteTitle">删除抓包记录</h3>
+      <p class="sub">将删除会话 <span id="deleteSession">—</span> 及其在磁盘上的记录文件（<span id="deleteSize">—</span>），删除后不可恢复。</p>
+      <p class="note" id="deleteNote" hidden>该会话正在抓包，将先停止抓包再删除。</p>
+      <div class="actions">
+        <button class="btn" id="deleteCancel" type="button">取消</button>
+        <button class="btn danger" id="deleteConfirm" type="button">删除</button>
       </div>
     </div>
   </div>

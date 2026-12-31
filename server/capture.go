@@ -54,6 +54,7 @@ type Capture struct {
 	Config    CaptureConfig
 	State     string
 	Dir       string   // 采集目录（$FFOS_APP_DATA_DIR/captures/<id>/）
+	History   bool     // 历史会话：服务重启时从 captures/ 扫描恢复，首次查看包列表时惰性解析
 	Files     []string // 当前采集文件列表（按文件名排序）
 	FileSize  int64    // 采集目录内当前文件总字节数
 	Received  int64    // dumpcap -S 统计的 Received（累计）
@@ -61,17 +62,21 @@ type Capture struct {
 	StartedAt time.Time
 	StoppedAt time.Time
 
-	mu         sync.Mutex
-	cmd        *exec.Cmd
-	packets    []PacketRow                // 增量解析得到的完整包（按序号递增）
-	lastPacket int                        // 已解析到的最后帧号
-	fileStates map[string]*fileParseState // 各采集文件的增量解析进度
-	lastErr    string
-	stoppedCh  chan struct{}
-	statsCh    chan string // dumpcap -S 输出行
+	mu            sync.Mutex
+	parseMu       sync.Mutex // 串行化 parseOnce（后台解析与历史会话惰性解析互斥）
+	cmd           *exec.Cmd
+	packets       []PacketRow                // 增量解析得到的完整包（按序号递增）
+	lastPacket    int                        // 已解析到的最后帧号
+	fileStates    map[string]*fileParseState // 各采集文件的增量解析进度
+	lastErr       string
+	removing      bool // 正在删除：parseOnce 直接返回，避免与目录删除竞争
+	historyParsed bool // 历史会话是否已触发过惰性解析
+	stoppedCh     chan struct{}
+	parseDone     chan struct{} // 后台增量解析循环结束信号（无循环的会话创建时即关闭）
+	statsCh       chan string   // dumpcap -S 输出行
 }
 
-// captureManager 管理全部抓包会话（内存态；重启后历史会话文件保留但不再关联）。
+// captureManager 管理全部抓包会话（内存态；启动时扫描 captures/ 下的历史目录登记为历史会话）。
 type captureManager struct {
 	rt        *Runtime
 	dataDir   string
@@ -82,9 +87,79 @@ type captureManager struct {
 	onChanged func() // 状态变化回调（SSE 推送给已连接客户端）；可为 nil
 }
 
-// newCaptureManager 创建会话管理器。
+// historyDirRe 匹配 captures/ 下由本服务创建的会话目录名（c-NNN）。
+var historyDirRe = regexp.MustCompile(`^c-(\d+)$`)
+
+// newCaptureManager 创建会话管理器，并扫描 captures/ 下重启遗留的目录作为历史会话。
 func newCaptureManager(rt *Runtime, dataDir string) *captureManager {
-	return &captureManager{rt: rt, dataDir: dataDir, captures: map[string]*Capture{}}
+	m := &captureManager{rt: rt, dataDir: dataDir, captures: map[string]*Capture{}}
+	m.loadHistory()
+	return m
+}
+
+// loadHistory 扫描 $FFOS_APP_DATA_DIR/captures/ 下的 c-NNN 目录，登记为历史会话
+// （只读元信息、状态 stopped、History=true，不还原接口/过滤/丢包统计）；同时把
+// nextID 推到现有最大编号，避免重启后新会话与遗留目录重号。目录不存在时静默跳过。
+func (m *captureManager) loadHistory() {
+	root := filepath.Join(m.dataDir, "captures")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	type historyItem struct {
+		num int
+		id  string
+		dir string
+		mod time.Time
+	}
+	var found []historyItem
+	maxNum := m.nextID
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		match := historyDirRe.FindStringSubmatch(e.Name())
+		if match == nil {
+			continue
+		}
+		n, err := strconv.Atoi(match[1])
+		if err != nil {
+			continue
+		}
+		mod := time.Now()
+		if info, err := e.Info(); err == nil {
+			mod = info.ModTime()
+		}
+		found = append(found, historyItem{num: n, id: e.Name(), dir: filepath.Join(root, e.Name()), mod: mod})
+		if n > maxNum {
+			maxNum = n
+		}
+	}
+	// 按编号数值升序登记，保证界面会话列表顺序与创建顺序一致。
+	sort.Slice(found, func(i, j int) bool { return found[i].num < found[j].num })
+	for _, it := range found {
+		if _, exists := m.captures[it.id]; exists {
+			continue
+		}
+		// 历史会话没有运行中的进程与解析循环：stoppedCh/parseDone 创建即关闭，
+		// 使 stop()/remove() 的等待逻辑与普通已停止会话行为一致。
+		stoppedCh := make(chan struct{})
+		close(stoppedCh)
+		parseDone := make(chan struct{})
+		close(parseDone)
+		cap := &Capture{
+			ID:        it.id,
+			State:     CaptureStateStopped,
+			Dir:       it.dir,
+			History:   true,
+			StartedAt: it.mod,
+			stoppedCh: stoppedCh,
+			parseDone: parseDone,
+		}
+		m.captures[it.id] = cap
+		m.order = append(m.order, it.id)
+	}
+	m.nextID = maxNum
 }
 
 // normalizeConfig 校验并填充默认值；返回错误时由调用方返回 INVALID_REQUEST。
@@ -153,14 +228,25 @@ func (m *captureManager) start(cfg CaptureConfig) (*Capture, error) {
 	m.mu.Unlock()
 
 	dir := filepath.Join(m.dataDir, "captures", id)
+	// 记录目录是否在本会话创建前已存在：启动失败时只清理本次新建的目录，
+	// 避免残留空目录被下次启动扫描成历史会话。
+	_, statErr := os.Stat(dir)
+	dirPreexisting := statErr == nil
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("%w: %v", errCaptureStartFailed, err)
+	}
+	// cleanupDir 清理本次启动失败时新建的采集目录（已存在目录不动）。
+	cleanupDir := func() {
+		if !dirPreexisting {
+			_ = os.RemoveAll(dir)
+		}
 	}
 	// dumpcap 以 root 启动后丢弃 capabilities（无 CAP_DAC_OVERRIDE），若数据目录被
 	// ffos 重装时 chown 给专用用户，则 root 仅命中 group=root 位；逐级补 group/other
 	// 的 x 位，保证 dumpcap 能进入 captures/<id>/ 写入 -w 文件。
 	for _, p := range []string{m.dataDir, filepath.Join(m.dataDir, "captures"), dir} {
 		if err := ensureTraversableX(p); err != nil {
+			cleanupDir()
 			return nil, fmt.Errorf("%w: %v", errCaptureStartFailed, err)
 		}
 	}
@@ -171,6 +257,7 @@ func (m *captureManager) start(cfg CaptureConfig) (*Capture, error) {
 		Dir:       dir,
 		StartedAt: time.Now(),
 		stoppedCh: make(chan struct{}),
+		parseDone: make(chan struct{}),
 		statsCh:   make(chan string, 64),
 	}
 
@@ -207,9 +294,11 @@ func (m *captureManager) start(cfg CaptureConfig) (*Capture, error) {
 	cmd.Stderr = &stderrBuf
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		cleanupDir()
 		return nil, fmt.Errorf("%w: %v", errCaptureStartFailed, err)
 	}
 	if err := cmd.Start(); err != nil {
+		cleanupDir()
 		return nil, fmt.Errorf("%w: %v", errCaptureStartFailed, err)
 	}
 	cap.cmd = cmd
@@ -433,7 +522,9 @@ func (m *captureManager) stop(cap *Capture) error {
 	return nil
 }
 
-// remove 停止并删除会话及其采集文件。
+// remove 停止并删除会话及其采集文件（内存会话与历史会话都适用）。
+// 删除顺序：先打 removing 标记（让后台解析循环/惰性解析不再访问目录），停止 dumpcap
+// 并等待其退出，等后台解析循环结束，再抢 parseMu 等惰性解析结束，最后删除采集目录。
 func (m *captureManager) remove(id string) error {
 	m.mu.Lock()
 	cap, ok := m.captures[id]
@@ -441,12 +532,35 @@ func (m *captureManager) remove(id string) error {
 		m.mu.Unlock()
 		return errNotFound
 	}
+	// 先打上 removing 标记（在会话锁内），让后台解析循环停止后不再做最终解析，
+	// 并让 parseOnce/惰性解析在进入时直接返回。
+	cap.mu.Lock()
+	cap.removing = true
+	cap.mu.Unlock()
 	delete(m.captures, id)
+	for i, oid := range m.order {
+		if oid == id {
+			m.order = append(m.order[:i], m.order[i+1:]...)
+			break
+		}
+	}
 	m.mu.Unlock()
 	_ = m.stop(cap)
-	_ = os.RemoveAll(cap.Dir)
+	// 等后台解析循环退出（仅运行中的实时会话会真正阻塞；已停止/历史会话的 parseDone 已关闭）。
+	// 单测里手工构造的 Capture 可能未初始化 parseDone，此时无需等待。
+	if cap.parseDone != nil {
+		<-cap.parseDone
+	}
+	// 历史会话的惰性解析（ensureHistoryParsed）不经过 parseLoop，可能仍在 parseOnce 中；
+	// 抢一次 parseMu 等待其结束（parseOnce 开头已检查 removing 并提前返回）。
+	cap.parseMu.Lock()
+	cap.parseMu.Unlock()
+	err := os.RemoveAll(cap.Dir)
 	if m.onChanged != nil {
 		m.onChanged()
+	}
+	if err != nil {
+		return fmt.Errorf("%w: 删除采集目录失败：%v", errUpstream, err)
 	}
 	return nil
 }
@@ -510,6 +624,7 @@ type CaptureSummary struct {
 	Interface    string        `json:"interface"`
 	Filter       string        `json:"filter"`
 	State        string        `json:"state"`
+	History      bool          `json:"history,omitempty"`
 	Received     int64         `json:"received"`
 	Dropped      int64         `json:"dropped"`
 	Packets      int           `json:"packets"`
@@ -527,12 +642,18 @@ func (m *captureManager) summary(cap *Capture) CaptureSummary {
 	cap.mu.Lock()
 	defer cap.mu.Unlock()
 	files := m.captureFiles(cap)
+	title := cap.Config.Interface
+	if cap.History {
+		// 历史会话只保留目录与文件，界面用固定标题标识来源（接口/过滤不在重启后还原）。
+		title = "历史会话"
+	}
 	s := CaptureSummary{
 		ID:           cap.ID,
-		Title:        cap.Config.Interface,
+		Title:        title,
 		Interface:    cap.Config.Interface,
 		Filter:       cap.Config.Filter,
 		State:        cap.State,
+		History:      cap.History,
 		Received:     cap.Received,
 		Dropped:      cap.Dropped,
 		Packets:      len(cap.packets),

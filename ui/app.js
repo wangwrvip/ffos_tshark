@@ -163,6 +163,7 @@
     el.lossDropped.textContent = String(dropped);
     el.lossReceived.textContent = s ? String(s.received) : '0';
     el.exportBtn.disabled = !s || !s.packets;
+    el.deleteBtn.disabled = !s;
     // 缓冲提示联动。
     var b = Number(el.bufferMiB.value) || 0;
     if (b > 0 && b <= 2) {
@@ -178,7 +179,8 @@
       var o = document.createElement('option');
       o.value = sess.id;
       var st = sess.state === 'running' ? '抓包中' : (sess.state === 'failed' ? '失败' : '已停止');
-      o.textContent = sess.id + ' · ' + sess.title + ' · ' + sess.packets + ' 包 · ' + st;
+      var hist = sess.history ? '历史' : '';
+      o.textContent = sess.id + ' · ' + (hist ? hist + ' · ' : '') + sess.title + ' · ' + sess.packets + ' 包 · ' + st;
       el.sessionSelect.appendChild(o);
     });
     if (state.activeId) el.sessionSelect.value = state.activeId;
@@ -408,6 +410,47 @@
     loadPackets();
   }
 
+  // ===== 删除会话（当前会话或重启后扫描到的历史会话） =====
+  // 宿主 sandbox 禁用 alert/confirm/prompt，删除前用应用内弹窗确认。
+  function fmtBytes(n) {
+    var v = Number(n) || 0;
+    if (v >= 1024 * 1024 * 1024) return (v / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+    if (v >= 1024 * 1024) return (v / 1024 / 1024).toFixed(1) + ' MB';
+    if (v >= 1024) return (v / 1024).toFixed(1) + ' KB';
+    return v + ' B';
+  }
+  function openDelete() {
+    var s = activeSession();
+    if (!s) { showToast('请先选择一个会话。'); return; }
+    el.deleteSession.textContent = s.id + '（' + (s.history ? '历史会话' : (s.title || s.interface)) + '，' + s.packets + ' 包）';
+    el.deleteSize.textContent = fmtBytes(s.sizeBytes);
+    el.deleteNote.hidden = s.state !== 'running';
+    el.deleteOverlay.hidden = false;
+    el.deleteConfirm.focus();
+  }
+  function confirmDelete() {
+    var s = activeSession();
+    if (!s) { el.deleteOverlay.hidden = true; return; }
+    el.deleteConfirm.disabled = true;
+    apiFetch('api/captures/' + encodeURIComponent(s.id), { method: 'DELETE' }).then(function (res) {
+      el.deleteConfirm.disabled = false;
+      el.deleteOverlay.hidden = true;
+      if (!res.ok) { showToast('删除失败：' + errMessage(res)); return; }
+      showToast('已删除：' + s.id + '（' + fmtBytes(s.sizeBytes) + '）');
+      // 删除的是运行中的会话时停止轮询（其 dumpcap 已由后端停止）。
+      if (state.runningId === s.id) { stopPolling(); state.runningId = null; }
+      // 清掉当前选中与详情，等待列表刷新后回退到最后一个会话或空。
+      state.selectedNo = null;
+      state.packets = []; state.packetTotal = 0; state.parsedThrough = 0;
+      el.detailTitle.innerHTML = '<h2>包详情</h2><span class="muted">未选择数据包</span>';
+      el.detailBody.innerHTML = '<div class="detail-empty">在包列表点击任一数据包，这里显示协议层级（对应 tshark -V）。</div>';
+      el.hexTitle.innerHTML = '<h2>字节</h2><span class="muted">未选择数据包</span>';
+      el.hexBody.innerHTML = '<div class="detail-empty">这里显示包字节（对应 tshark -x）。</div>';
+      if (state.activeId === s.id) state.activeId = null;
+      return loadCaptures().then(function () { loadPackets(); });
+    });
+  }
+
   // ===== 导出 =====
   function openExport() {
     var s = activeSession();
@@ -495,6 +538,10 @@
     el.exportCancel.addEventListener('click', function () { el.exportOverlay.hidden = true; });
     el.exportConfirm.addEventListener('click', confirmExport);
     el.exportOverlay.addEventListener('click', function (e) { if (e.target === el.exportOverlay) el.exportOverlay.hidden = true; });
+    el.deleteBtn.addEventListener('click', openDelete);
+    el.deleteCancel.addEventListener('click', function () { el.deleteOverlay.hidden = true; });
+    el.deleteConfirm.addEventListener('click', confirmDelete);
+    el.deleteOverlay.addEventListener('click', function (e) { if (e.target === el.deleteOverlay) el.deleteOverlay.hidden = true; });
     el.openFileBtn.addEventListener('click', openFilePick);
     el.fileInput.addEventListener('change', uploadFile);
     document.querySelectorAll('.tab').forEach(function (tab) {
@@ -515,7 +562,7 @@
       recvPill: $('recvPill'), recvCount: $('recvCount'),
       dropPill: $('dropPill'), dropCount: $('dropCount'),
       startBtn: $('startBtn'), stopBtn: $('stopBtn'), statsBtn: $('statsBtn'),
-      exportBtn: $('exportBtn'), openFileBtn: $('openFileBtn'),
+      exportBtn: $('exportBtn'), deleteBtn: $('deleteBtn'), openFileBtn: $('openFileBtn'),
       sessionSelect: $('sessionSelect'),
       displayFilter: $('displayFilter'), applyFilterBtn: $('applyFilterBtn'), clearFilterBtn: $('clearFilterBtn'),
       filterChips: $('filterChips'),
@@ -533,6 +580,8 @@
       exportOverlay: $('exportOverlay'), exportSession: $('exportSession'), exportFormat: $('exportFormat'),
       exportFiltered: $('exportFiltered'), exportFilterText: $('exportFilterText'),
       exportCancel: $('exportCancel'), exportConfirm: $('exportConfirm'),
+      deleteOverlay: $('deleteOverlay'), deleteSession: $('deleteSession'), deleteSize: $('deleteSize'),
+      deleteNote: $('deleteNote'), deleteCancel: $('deleteCancel'), deleteConfirm: $('deleteConfirm'),
       fileInput: $('fileInput'),
       toast: $('toast')
     };

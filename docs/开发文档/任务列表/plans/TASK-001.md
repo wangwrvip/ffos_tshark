@@ -1,7 +1,7 @@
 # TASK-001：ffos tshark 抓包分析应用（com.ffos.tshark）
 
-更新日期：2026-12-30
-状态：待开始
+更新日期：2026-12-31
+状态：已完成
 
 ## 目标
 
@@ -9,7 +9,7 @@
 
 1. 在浏览器里完成**接口选择 → 抓包过滤 → 实时抓包 → 包列表/详情/统计 → 导出**；
 2. 支持离线打开/分析已有 pcap/pcapng，更详细分析可导出供 Wireshark；
-3. 控制采集缓冲与丢包：`dumpcap -B` 缓冲可配、`-S` 采集统计并展示 Received/Dropped、环形文件限盘、服务端增量解析不阻塞采集。
+3. 控制采集缓冲与丢包：`dumpcap -B` 缓冲可配、退出时解析 dumpcap 汇总行展示 Received/Dropped（实现修正：`-S` 与 `-b` 互斥不可用，见详细设计）、环形文件限盘、服务端增量解析不阻塞采集。
 
 ## 已确认决策
 
@@ -23,7 +23,7 @@
 | 2026-12-30 | 分析深度：标准四件套（包列表、详情树、统计、导出）+ 捕获过滤/显示过滤 | 用户任务登记选择 |
 | 2026-12-30 | 任务档位：full（REQ + 设计 + 用例 + 审核 + 计划） | 用户任务登记选择 |
 | 2026-12-30 | 实测：tshark + 依赖库未压缩约 174 MiB（`libwireshark.so` 119 MB），ffos 包限 200 MiB（解压后总量与上传都限）；Ubuntu noble amd64 有包，arm64 ports 可达 | 本机实测 |
-| 2026-12-30 | 实测：tshark 读截断文件返回退出码 2 `cut short`，但已完整包先输出；dumpcap `-S` 每秒输出 `Interface Received Dropped`；默认缓冲 2 MiB | 本机实测 |
+| 2026-12-30 | 实测：tshark 读截断文件返回退出码 2 `cut short`，但已完整包先输出；dumpcap `-S` 每秒输出 `Interface Received Dropped`；默认缓冲 2 MiB（后续实现修正：`-S` 与 `-b` 环形互斥，抓包改在退出时解析汇总行，不再传 `-S`） | 本机实测 |
 
 ## 范围
 
@@ -42,15 +42,15 @@
 ### M2 运行时定位与进程封装
 
 - `server/runtime.go`：定位 `bin/tshark|dumpcap|capinfos|mergecap`、`lib/`、数据目录（`WIRESHARK_DATA_DIR`），设置子进程环境（`LD_LIBRARY_PATH`、`WIRESHARK_CONFIG_DIR` 指向数据目录）；缺失/不可执行返回明确错误并 `tsharkAvailable=false`；`version` 探测。
-- `server/capture.go`：`Capture` 会话模型与 `dumpcap` 子进程启动/停止/超时；命令构造（`-i -f -s -p -B -b filesize: -b files: -w -a duration:/packets: -S`）；`-S` stdout 逐行解析（支持 `-M` 或默认表格行）得到 Received/Dropped；SIGTERM 停止并等待刷盘；采集目录 `$FFOS_APP_DATA_DIR/captures/<id>/`。
+- `server/capture.go`：`Capture` 会话模型与 `dumpcap` 子进程启动/停止/超时；命令构造（`-i -f -s -p -B -b filesize: -b files: -w -a duration:/packets:`，**不传 `-S`**——`-S` 与 `-b` 环形互斥会报 `Ring buffer requested, but a capture isn't being done.`）；抓包结束时解析 stderr 汇总行 `Packets received/dropped on interface ...` 得到 Received/Dropped（`applySummaryLines`）；SIGTERM 停止并等待刷盘；采集目录 `$FFOS_APP_DATA_DIR/captures/<id>/`。
 - 验收：TC-TSHARK-003/004/010/012/013/014。
 
 ### M3 增量解析、查询与导出
 
-- `server/parser.go`：增量读取当前写入文件，`tshark -r <file> -Y "frame.number > <last>" -T fields -E separator=, ...`（字段 `frame.number/frame.time_relative/ip.src/ip.dst/_ws.col.Protocol/_ws.col.Info/frame.len/frame.protocols`）；截断文件接受已输出完整包、忽略 `cut short`（退出码 2）；解析游标 `parseOffset`/`parsedThroughPacket`；内存环形缓存（默认 5000 条，可配）与限流（500ms 轮询）；多文件环形合并读取。
+- `server/parser.go`：增量读取当前写入文件，`tshark -r <file> -Y "frame.number > <last>" -T fields -E separator=/t ...`（实际字段 `frame.number/frame.time_relative/_ws.col.Source/_ws.col.Destination/_ws.col.Protocol/_ws.col.Info/frame.len/frame.protocols`）；截断文件接受已输出完整包、忽略 `cut short`（退出码 2）；解析游标按文件 `fileStates`（`parsedCount`/`base`）与 `lastPacket`（接口 `parsedThroughPacket`）；内存环形缓存固定 5000 条（`maxInMemoryPackets`，不可配）与 500ms 轮询；多文件按 mtime 排序逐个读取。
 - `server/query.go`：包列表分页 + 显示过滤器（`-Y`）查询；单包详情（`-V` 树、`-x` hex）；字段/协议索引缓存（`tshark -G fields`/`-G protocols`，延迟初始化、按关键词过滤）；统计（`conv,tcp|udp|ip|eth`、`endpoints,*`、`io,phs`、`io,stat`、`expert`）。
-- `server/export.go`：导出 `pcapng`/`pcap`（`tshark -r ... -Y ... -w` / `-F pcap`，多文件用 `mergecap`），流式响应。
-- 验收：TC-TSHARK-005～009/011。
+- `server/query.go`（`exportCapture`，原名 `export.go`）：导出 `pcapng`/`pcap`（`tshark -r ... -Y ... -w` / `-F pcap`，多文件用 `mergecap`），生成临时文件后下载响应。
+- 验收：TC-TSHARK-005～009/011（自动化见 `server/server_test.go` 对应 `Test*`）。
 
 ### M4 HTTP API 与静态前端
 
@@ -60,7 +60,7 @@
 
 ### M5 测试、文档与收尾
 
-- 单元/集成测试（Go 测试、`ui/app_test.mjs` 如可用）；测试记录回填；`doc_lint.py`/`doc_symbols.py` 通过；任务导航状态更新；进度记忆同步。
+- 单元/集成测试（Go 测试 `server/server_test.go`；`ui/app_test.mjs` 未创建，前端用 `node --check` 手工校验）；测试记录回填；`doc_lint.py`/`doc_symbols.py` 通过；任务导航状态更新；进度记忆同步。
 
 ## 风险与对策
 
@@ -68,7 +68,7 @@
 | --- | --- |
 | 随包 tshark+lib 解压后接近 200 MiB 上限 | 排除系统基础库；只带 tshark/dumpcap/capinfos/mergecap 所需库与必要数据目录；打包后实测 `du` 总量；必要时裁剪 data/插件 |
 | arm64 运行时获取 | 从 Ubuntu ports 下载 arm64 同名包解包；`fetch-tshark.sh` 按架构参数化 |
-| 实时抓包丢包 | `-B` 可配（默认 16 MiB）、`-S` 丢包统计展示、环形限盘、解析异步限流不阻塞 dumpcap |
+| 实时抓包丢包 | `-B` 可配（默认 16 MiB）、抓包结束解析汇总行展示丢包、环形限盘、解析异步限流不阻塞 dumpcap（`-S` 与 `-b` 互斥不可用） |
 | 截断文件解析失败 | 只接受已输出完整包并忽略 cut-short 退出码；按游标增量、失败重试 |
 | 本机无真实 tshark/dumpcap 权限 | 测试用桩脚本覆盖命令构造/统计解析/截断处理；真实二进制冒烟在具备权限环境补验 |
 | `app-key.json` 需重新签发 | 任务中记录需平台方按 `permissions: ["root"]` 重新签发，不自行伪造 |

@@ -113,6 +113,8 @@
 | 日期 | 模块 | 文档 | 回归测试 | 状态 |
 | --- | --- | --- | --- | --- |
 
+当前项目尚未建立按源文件镜像的独立代码检查文档（`src/` 下仅有模板）；日常回归以 `make test`、`go vet ./server`、`gofmt -l server`、`node --check ui/app.js` 与 `doc_lint.py`/`doc_symbols.py` 为准。
+
 行写法示例（把尖括号内容换成实际值）：
 
 ```markdown

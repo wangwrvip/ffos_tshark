@@ -13,9 +13,9 @@
 - `make fetch-tshark`：下载并解包 Ubuntu noble 的 tshark 运行时（amd64/arm64）到 `third_party/tshark/v4.2.2/linux-<arch>/`
 - `make build`：构建 `bin/server`，并复制 `bin/{tshark,dumpcap,capinfos,mergecap}`、`lib/`、`share/wireshark/`
 - `make test`：`CGO_ENABLED=0 go test ./...`（桩脚本覆盖命令构造/统计解析/截断解析，不依赖真实 dumpcap 权限）
-- `make pack`：先 `make build`，再调用 `scripts/pack-app.sh` 生成 `dist/com.ffos.tshark.opkg`（约 54 MB，解压约 182 MB）
+- `make pack`：先 `make build`，再调用 `scripts/pack-app.sh` 生成 `dist/com.ffos.tshark.opkg`（约 54 MB，解压约 181 MiB / 190 MB）
 - `make build-linux-{amd64,arm64}` / `make pack-linux-{amd64,arm64}`：隔离目录跨架构构建/打包（`build/linux-<arch>/`、`dist/com.ffos.tshark-linux-<arch>.opkg`）
-- `make clean`：清除 `bin`、`dist`、`lib`、`share`、`third_party`、`.tmp`、`build`
+- `make clean`：清除 `bin`、`dist`、`lib`、`share`、`third_party`、`.tmp`（不含 `build/`，跨架构产物需手动清理）
 - 文档自检：`python3 tools/doc_kit/doc_lint.py`；符号校验：`python3 tools/doc_kit/doc_symbols.py`
 
 ## 架构速览
@@ -30,9 +30,9 @@
 - `server/query.go`：`fieldsIndex`（`tshark -G fields/protocols` 缓存）、包列表/显示过滤分页、单包详情（`-V -x`）、统计（`conv/endpoints/io,phs/io,stat/expert`）、导出（`-w`/`-F pcap`，多文件用 `mergecap`）、离线导入（`importFile`）。
 - `server/api.go`：`server` 聚合运行时/会话/字段索引/SSE 订阅；路由 `/api/health`、`/api/interfaces`、`/api/fields`、`/api/captures`、`/api/captures/{id}/...`、`/api/import`；错误信封 `{"error":{"code","message"}}`；静态页 `ui/`。
 - `server/main.go`：`main` 监听 `FFOS_APP_SOCKET`（`0600`）或 `127.0.0.1:$FFOS_APP_PORT`（`defaultPort` = 18090）；数据 `FFOS_APP_DATA_DIR`（`captures/<id>/`、`tmp/`）、配置 `FFOS_APP_CONFIG_DIR`；SIGTERM 时停止抓包并清理临时文件。
-- `ui/index.html`、`ui/styles.css`、`ui/app.js`：Wireshark 式三段布局（顶栏 + 过滤条 + 包列表 + 下方协议树|十六进制）；抓包设置/统计/导出/删除确认弹窗；相对路径 API；轮询刷新；顶栏「删除」按钮（`deleteBtn` → `deleteOverlay`）调用 `DELETE api/captures/{id}`，会话下拉带「历史」标识。
-- `scripts/fetch-tshark.sh`：用项目内临时 apt 目录非 root 下载解包 Ubuntu noble `tshark` 及依赖 deb，按 `readelf` NEEDED 闭包复制非系统基础库；`scripts/pack-app.sh` 扩展白名单（`bin/{tshark,dumpcap,capinfos,mergecap}`、`lib/`、`share/wireshark/`）；`scripts/pack-arch.sh` 跨架构暂存打包。
-- 运行时体积：解压约 182 MB（`libwireshark.so.17` 119 MB、`libicudata.so.74` 29 MB），打包 `.opkg` 约 54 MB；ffos 包限 200 MiB。
+- `ui/index.html`、`ui/styles.css`、`ui/app.js`：Wireshark 式三段布局（顶栏 + 过滤条 + 包列表 + 下方协议树|十六进制）；抓包设置/统计/导出/删除确认弹窗；相对路径 API；700ms 轮询刷新；顶栏「删除」按钮（`deleteBtn` → `deleteOverlay`）调用 `DELETE api/captures/{id}`，会话下拉带「历史」标识；显示过滤输入防抖调用 `GET api/fields?q=`，空输入填充 `<datalist id="fieldSuggestions">`、有输入展示 `filterHints` 前 12 项（200+warning 时降级隐藏）；会话 `ringOverwritten=true` 时显示 `ringBanner` 覆盖提示；桌面宿主集成发送 Host Bridge `ffos:window.setTitle`/`ffos:notify`（`v:1` + `appId`，独立加载不发送）。
+- `scripts/fetch-tshark.sh`：用项目内临时 apt 目录非 root 下载解包 Ubuntu noble `tshark` 及依赖 deb，按 `readelf` NEEDED 闭包复制非系统基础库；`scripts/pack-app.sh` 扩展白名单（`bin/{tshark,dumpcap,capinfos,mergecap}`、`lib/`、`share/wireshark/`、`LICENSE.tshark`、`LICENSE.wireshark-common`）；`scripts/pack-arch.sh` 跨架构暂存打包。
+- 运行时体积：解压约 181 MiB / 190 MB（`libwireshark.so.17` 119.0 MiB / 124.8 MB、`libicudata.so.74` 29.4 MiB / 30.8 MB），打包 `.opkg` 约 54 MB；ffos 包限 200 MiB。
 
 ## 最容易违反的硬约束
 

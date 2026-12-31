@@ -23,10 +23,10 @@ ffos 上需要一个在浏览器里就能用的网络抓包/分析工具：当�
 做成一个 ffos 服务应用 `com.ffos.tshark`（显示名「tshark 抓包分析」），提供：
 
 1. **实时抓包**：选择接口（`dumpcap -D` 列表）、捕获过滤器（BPF，`-f`）、snaplen、混杂模式、自动停止条件；抓包期间实时展示包列表，停止后可保存/导出。
-2. **缓存与丢包控制**：dumpcap 采集缓冲可配（`-B`，默认放大到 16 MiB 或可配）、抓包结束时解析 dumpcap stderr 汇总行（`Packets received/dropped on interface '<x>': R/D`）更新 Received/Dropped 并在界面显示；采集写盘用环形文件（`-b filesize/files/duration`）限制磁盘占用；解析在 Go 服务侧异步进行，增量读取已写入的完整包，不阻塞抓包进程。（`-S` 是 dumpcap 的 run_once 选项，与 `-b` 环形多文件互斥，抓包命令不得使用。）
+2. **缓存与丢包控制**：dumpcap 采集缓冲可配（`-B`，默认放大到 16 MiB 或可配）、抓包结束时解析 dumpcap stderr 汇总行（`Packets received/dropped on interface '<x>': R/D`）更新 Received/Dropped 并在界面显示；采集写盘用环形文件（`-b filesize/files`）限制磁盘占用（自动停止用 `-a duration/packets`）；解析在 Go 服务侧异步进行，增量读取已写入的完整包，不阻塞抓包进程。（`-S` 是 dumpcap 的 run_once 选项，与 `-b` 环形多文件互斥，抓包命令不得使用。）
 3. **接口过滤与显示过滤**：接口列表过滤；显示过滤器（Wireshark 语法 `-Y`）对包列表与服务端检索生效；抓包过滤器（BPF `-f`）在采集时生效。
 4. **简单分析**：包列表（时间/源/目的/协议/长度/摘要）、单包详情树（`-V`）、统计页（会话 `conv,*`、端点 `endpoints,*`、协议层级 `io,phs`、IO 速率 `io,stat`、专家信息 `expert`）、`-G fields/protocols` 提供过滤字段提示。
-5. **导出**：把当前抓取或过滤后的结果导出 `.pcapng`/`.pcap`、或导出原始采集文件，供桌面 Wireshark 进一步分析；可选按显示过滤导出。
+5. **导出**：把当前抓取或过滤后的结果导出 `.pcapng`/`.pcap`（由 tshark `-r ... -w` 写出，可选显示过滤；多文件先 `mergecap` 合并），供桌面 Wireshark 进一步分析。
 
 ## 范围
 
@@ -51,12 +51,12 @@ ffos 上需要一个在浏览器里就能用的网络抓包/分析工具：当�
 | AC-2 | 接口页能列出本机接口（读取 `dumpcap -D`），并支持接口名称过滤 | 本机运行后用 curl 调 API 检查返回 JSON |
 | AC-3 | 开始实时抓包可带 BPF 捕获过滤（`-f`）、snaplen、混杂模式、自动停止条件；抓包中包列表通过 SSE/轮询持续增长；停止后会话状态为已停止且数据保留 | 本机以假/真实 dumpcap 冒烟脚本 + 手工接口测试 |
 | AC-4 | 采集缓冲 `-B` 可配置、环形文件大小/数量可配置；抓包结束时解析 dumpcap 汇总行，界面显示采集统计（Received/Dropped）与丢包数；丢包数 > 0 时给出提示 | 单元测试 + API 返回 JSON 字段检查 |
-| AC-5 | 包列表支持显示过滤器 `-Y` 服务端过滤、分页；单包详情可展协议层级树；字段提示来自 `-G fields/protocols` 缓存 | 本机用样例 pcap + curl 检查 |
+| AC-5 | 包列表支持显示过滤器 `-Y` 服务端过滤、分页；单包详情可展协议层级树；字段提示来自 `-G fields/protocols` 缓存（`GET /api/fields`，前端显示过滤输入提供 `<datalist>` 与提示条，运行时不可用时降级隐藏） | 本机用样例 pcap + curl 检查接口 + 浏览器手工检查提示 |
 | AC-6 | 统计页可返回会话、端点、协议层级、IO 速率和专家信息，展示在界面 | 本机样例 pcap API 检查 + 前端手工检查 |
 | AC-7 | 导出接口可下载 `.pcapng`/`.pcap`（可带显示过滤），导出文件可被本机 tshark/capinfos 正常读取 | curl 下载后 `capinfos` 校验 |
 | AC-8 | 解析截断文件（抓包进行中的环形文件）只读取完整包、不报致命错误；服务不因单文件损坏崩溃 | 单元测试（截断 pcap/pcapng 样例） |
 | AC-9 | 随包 tshark 运行时缺失/不可执行时，服务返回明确错误（可离线分析/页面正常打开） | 单元测试 + 手工移除运行时检查 |
-| AC-10 | 相关文档（概要设计、模块设计、测试用例、计划、任务导航、指标规则）齐全，`doc_lint.py` 与 `doc_symbols.py` 通过 | 运行 doc-kit 检查 |
+| AC-10 | 相关文档（概要设计、模块设计、测试用例、计划、任务导航）齐全，`doc_lint.py` 与 `doc_symbols.py` 通过 | 运行 doc-kit 检查 |
 
 ## 变更记录
 

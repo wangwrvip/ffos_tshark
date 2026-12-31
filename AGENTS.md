@@ -141,7 +141,7 @@ func newHandler(uiDir string) http.Handler {
 - `make build`：`CGO_ENABLED=0 go build -trimpath -o bin/server ./server`
 - `make test`：`CGO_ENABLED=0 go test ./...`
 - `make pack`：先 `make build`，再 `scripts/pack-app.sh . dist/$(APP_ID).opkg`（`scripts/pack-app.sh` 需要 `python3` 解析 `manifest.json`；`bin/server` 仍是占位脚本时拒绝打包）
-- `make clean`：删除 `bin` 与 `dist`
+- `make clean`：删除 `bin`、`dist`、`lib`、`share`、`third_party`、`.tmp`（不含 `build/`）
 - 文档自检：`python3 tools/doc_kit/doc_lint.py`；符号校验：`python3 tools/doc_kit/doc_symbols.py`
 
 ## git 提交格式
@@ -162,7 +162,7 @@ func newHandler(uiDir string) http.Handler {
 
 - 平台：Linux / bash。命令用 bash，路径用 `/`，脚本 shebang 用 `#!/usr/bin/env bash` 或 `#!/bin/sh`；不写 PowerShell / Windows 分支。
 - Python 文档工具统一用 `python3` 执行。
-- 暂按本机 Linux 构建（`make build/test/pack`）；尚未配置交叉编译目标，后续需要 ffos 目标板构建时按「参数化脚本 + 文档」补充（工具链路径只出现在命令行，不写进构建文件）。
+- 本机 Linux 构建用 `make build/test/pack`；已配置隔离目录跨平台构建/打包目标 `make build-linux-{amd64,arm64}` / `pack-linux-{amd64,arm64}`（输出 `build/linux-<arch>/` 与 `dist/com.ffos.tshark-linux-<arch>.opkg`，不覆盖本机构建，随包运行时按架构取 `third_party/tshark/v4.2.2/linux-<arch>/`）。
 - 工作目录按应用安装目录对待，前端资源用相对路径加载。
 - 新任务工作方式：任何新任务（需求澄清、新特性、改行为、做计划）先走 `superpowers:brainstorming` 再动手；简单问题直接回答，日常任务按 doc-kit 流程（`doc-kit-task` / `doc-kit-plan` 等）执行。
 

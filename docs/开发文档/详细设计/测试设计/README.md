@@ -1,13 +1,13 @@
 # ffos_tshark 测试设计
 
-更新日期：2026-12-30
+更新日期：2026-12-31
 
 ## 分层与目录
 
 测试分三层，各自有固定目录：
 
-- 单元测试：`server/*_test.go`，按模块拆分，白盒验证函数级行为（Go `testing`，仅标准库；桩脚本覆盖命令构造/统计解析/截断解析，不依赖真实 dumpcap 权限）。
-- 集成测试：`server/server_test.go` 的 HTTP 路由测试（`httptest`）与本机真实 tshark 运行时的导入/查询/统计/导出冒烟。
+- 单元测试：`server/server_test.go`（当前单一测试文件，覆盖 HTTP 路由、命令构造、统计解析、截断解析、历史会话与删除；新增模块可按 `<文件>_test.go` 拆分并同步用例），白盒验证函数级行为（Go `testing`，仅标准库；桩脚本不依赖真实 dumpcap 权限）。
+- 集成测试：本机真实 tshark 运行时的导入/查询/统计/导出冒烟（手工执行，结果记入测试记录）；HTTP 路由测试用 `httptest`（同 `server/server_test.go`）。
 - 上板测试：真实 ffos 设备上安装 `.opkg`（amd64/arm64）后验证 root 权限实时抓包、丢包统计与界面操作。
 
 ## 编写顺序

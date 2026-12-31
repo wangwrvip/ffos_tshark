@@ -8,6 +8,7 @@
 - 缓存与丢包控制：采集缓冲 `-B`（默认 16 MiB，可配）、环形文件 `-b filesize/files` 限盘、解析异步限流不阻塞 dumpcap；丢包统计在抓包结束时解析 dumpcap 汇总行（`-S` 与 `-b` 互斥，不能用于抓包）；
 - 界面三段式（Wireshark 风格）：顶部工具栏 + 全宽包列表 + 下方左右分栏（协议树 `tshark -V` | 十六进制 `tshark -x`）；抓包设置/统计/导出用弹窗；
 - 显示过滤 `-Y`（服务端 `tshark -Y` 精确过滤）、单包详情、统计（会话/端点/协议层级/IO 速率/专家信息）、导出 `.pcapng`/`.pcap`（可选显示过滤）供桌面 Wireshark 深入分析、打开已有 pcap/pcapng 文件离线分析；
+- 会话管理：顶栏「删除」按钮（应用内确认弹窗）删除当前会话及其 `captures/<id>/` 记录文件；服务启动时扫描 `captures/` 下遗留的 `c-NNN` 目录作为「历史会话」列出（首次查看时惰性解析），同样可查看与删除；新会话编号自动顺延不与历史目录重号；
 - 实时抓包需要 root：`manifest.json` 为 `schemaVersion: 2` + `permissions: ["root"]`；`app-key.json` 由平台方按 root 权限签发。
 
 ## 目录结构

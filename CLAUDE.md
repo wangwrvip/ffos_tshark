@@ -25,11 +25,12 @@
 - 应用标识：`manifest.json` 的 `id` 为 `com.ffos.tshark`、`name` 为 `Tshark 抓包分析`、`version` 为 `0.1.0`、`schemaVersion: 2` + `permissions: ["root"]`；`go.mod` 模块 `example.com/ffos-tshark`；`Makefile` 的 `APP_ID` 为 `com.ffos.tshark`。
 - `server/runtime.go`：`Runtime` 定位随包 `bin/{tshark,dumpcap,capinfos,mergecap}`、`lib/`（`LD_LIBRARY_PATH`）、`share/wireshark`（`WIRESHARK_DATA_DIR`）与 `WIRESHARK_CONFIG_DIR`；`Available()`/`Version()`/`runTshark()`/`validateDisplayFilter()`。
 - `server/capture.go`：`captureManager` 管理会话；`Capture` 持有 `dumpcap` 子进程（`-i -f -s -p -B -b filesize -b files -w -a`，**不能传 `-S`**：`-S` 是 dumpcap 的 run_once 选项，与 `-b` 环形互斥，会报 `Ring buffer requested, but a capture isn't being done.` 并退出不抓包）、环形文件、退出时解析 stderr 汇总行 `Packets received/dropped on interface '<x>': R/D` 更新 `Received`/`Dropped`（`applySummaryLines`）、`stop`/`remove`；配置结构 `CaptureConfig`、包行 `PacketRow`。
+- `server/capture.go` 历史会话与删除：`newCaptureManager` 调 `loadHistory` 扫描 `captures/c-NNN` 登记为历史会话（`History=true`、`history:true`、标题「历史会话」，`nextID` 顺延）；`ensureHistoryParsed`（`parser.go`）在历史会话首次查看包列表时惰性解析；`remove` 先打 `removing`、`stop`、等 `parseDone`/`parseMu` 再删目录；`parseOnce` 用 `parseMu` 串行化。
 - `server/parser.go`：后台增量解析（500ms 周期 `tshark -r <file> -Y "frame.number > N" -T fields`），`parseFieldsLine` 解析 `_ws.col.Source/Destination/Protocol/Info`、`frame.len`、`frame.protocols`；截断文件忽略 `cut short`（退出码 2）只接受已完整包；内存环形缓存 5000 条。
 - `server/query.go`：`fieldsIndex`（`tshark -G fields/protocols` 缓存）、包列表/显示过滤分页、单包详情（`-V -x`）、统计（`conv/endpoints/io,phs/io,stat/expert`）、导出（`-w`/`-F pcap`，多文件用 `mergecap`）、离线导入（`importFile`）。
 - `server/api.go`：`server` 聚合运行时/会话/字段索引/SSE 订阅；路由 `/api/health`、`/api/interfaces`、`/api/fields`、`/api/captures`、`/api/captures/{id}/...`、`/api/import`；错误信封 `{"error":{"code","message"}}`；静态页 `ui/`。
 - `server/main.go`：`main` 监听 `FFOS_APP_SOCKET`（`0600`）或 `127.0.0.1:$FFOS_APP_PORT`（`defaultPort` = 18090）；数据 `FFOS_APP_DATA_DIR`（`captures/<id>/`、`tmp/`）、配置 `FFOS_APP_CONFIG_DIR`；SIGTERM 时停止抓包并清理临时文件。
-- `ui/index.html`、`ui/styles.css`、`ui/app.js`：Wireshark 式三段布局（顶栏 + 过滤条 + 包列表 + 下方协议树|十六进制）；抓包设置/统计/导出弹窗；相对路径 API；轮询刷新。
+- `ui/index.html`、`ui/styles.css`、`ui/app.js`：Wireshark 式三段布局（顶栏 + 过滤条 + 包列表 + 下方协议树|十六进制）；抓包设置/统计/导出/删除确认弹窗；相对路径 API；轮询刷新；顶栏「删除」按钮（`deleteBtn` → `deleteOverlay`）调用 `DELETE api/captures/{id}`，会话下拉带「历史」标识。
 - `scripts/fetch-tshark.sh`：用项目内临时 apt 目录非 root 下载解包 Ubuntu noble `tshark` 及依赖 deb，按 `readelf` NEEDED 闭包复制非系统基础库；`scripts/pack-app.sh` 扩展白名单（`bin/{tshark,dumpcap,capinfos,mergecap}`、`lib/`、`share/wireshark/`）；`scripts/pack-arch.sh` 跨架构暂存打包。
 - 运行时体积：解压约 182 MB（`libwireshark.so.17` 119 MB、`libicudata.so.74` 29 MB），打包 `.opkg` 约 54 MB；ffos 包限 200 MiB。
 

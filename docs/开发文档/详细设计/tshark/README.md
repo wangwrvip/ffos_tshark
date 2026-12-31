@@ -38,7 +38,7 @@ POST /api/captures
   错误码：INVALID_REQUEST、CAPTURE_START_FAILED
 
 GET  /api/captures
-  返回：200 {"captures":[CaptureSummary...]}
+  返回：200 {"captures":[CaptureSummary...]}（含重启后扫描到的历史会话，history=true）
   错误码：无
 
 GET  /api/captures/{id}
@@ -50,8 +50,9 @@ POST /api/captures/{id}/stop
   错误码：NOT_FOUND、INVALID_REQUEST
 
 DELETE /api/captures/{id}
+  说明：删除会话并移除 captures/<id>/ 目录；运行中会话先停止 dumpcap 再删除；历史会话同样可删
   返回：204
-  错误码：NOT_FOUND
+  错误码：NOT_FOUND、UPSTREAM_ERROR（删除目录失败）
 
 GET  /api/captures/{id}/packets?filter=<display>&offset=0&limit=200
   参数：filter 为显示过滤器（Wireshark 语法）；offset/limit 分页
@@ -78,7 +79,8 @@ GET  /api/captures/{id}/events
 ## 数据结构
 
 - `CaptureConfig`：`interface`（必填，接口名或 `any`）、`filter`（BPF 捕获过滤，可为空）、`snaplen`（0=默认）、`promisc`（默认 false，`-p` 关闭混杂）、`bufferMiB`（`-B`，默认 16，范围 1..1024）、`ringFilesizeMB`（默认 64）、`ringFiles`（默认 4）、`duration`（秒，0=不限）、`maxPackets`（0=不限）。
-- `Capture`：`id`、`config`、`state`（`running`/`stopped`/`failed`）、`dir`（`$FFOS_APP_DATA_DIR/captures/<id>/`）、`files`（当前采集文件列表，dumpcap 环形文件）、`received`、`dropped`（来自 dumpcap 退出汇总行 `Packets received/dropped on interface '<x>': R/D` 解析）、`parseOffset`（增量解析游标）、`startedAt`、`stoppedAt`。
+- `Capture`：`id`、`config`、`state`（`running`/`stopped`/`failed`）、`dir`（`$FFOS_APP_DATA_DIR/captures/<id>/`）、`history`（重启后从 `captures/` 扫描到的历史会话，首次查看包列表时惰性解析）、`files`（当前采集文件列表，dumpcap 环形文件）、`received`、`dropped`（来自 dumpcap 退出汇总行 `Packets received/dropped on interface '<x>': R/D` 解析）、`parseOffset`（增量解析游标）、`startedAt`、`stoppedAt`。
+- `CaptureSummary`：`id`、`title`（历史会话为「历史会话」）、`interface`、`filter`、`state`、`history`（历史会话为 true）、`received`、`dropped`、`packets`、`files`、`sizeBytes`、`startedAt`、`stoppedAt`、`error`、`config`、`parsedThroughPacket`。
 - `PacketRow`：`number`、`time`、`src`、`dst`、`protocol`、`info`、`length`、`protocols`（来自 `tshark -T fields -e frame.number -e frame.time_relative -e ip.src -e ip.dst -e _ws.col.Protocol -e _ws.col.Info -e frame.len -e frame.protocols`）。
 - `PacketDetail`：`number`、`tree`（`tshark -V` 文本）或结构化 JSON、`hex`（`-x`）。
 - `FieldIndex`：启动或首次请求时用 `tshark -G fields`/`-G protocols` 生成并缓存的字段/协议列表（启动缓存，不随请求重新生成）。
@@ -86,7 +88,7 @@ GET  /api/captures/{id}/events
 
 ## 流程
 
-1. **启动**：服务读取 `FFOS_APP_SOCKET`（Unix socket，`0600`）或 `127.0.0.1:$FFOS_APP_PORT`（默认 `18090`）；定位随包运行时；恢复/清理 `$FFOS_APP_DATA_DIR/captures/` 中历史会话；启动解析缓存。
+1. **启动**：服务读取 `FFOS_APP_SOCKET`（Unix socket，`0600`）或 `127.0.0.1:$FFOS_APP_PORT`（默认 `18090`）；定位随包运行时；扫描 `$FFOS_APP_DATA_DIR/captures/` 下 `c-NNN` 目录登记为历史会话（状态 `stopped`、`history=true`、不还原接口/过滤/丢包统计，首次查看包列表时惰性解析），并将 `nextID` 推到现有最大编号（避免重启后新会话与遗留目录重号）；启动解析缓存。
 2. **开始抓包**：
    - 校验配置（接口名、过滤语法可用 `dumpcap -d -f <filter>` 或 tshark 校验，失败返回 `INVALID_FILTER`）；
    - 生成采集目录 `captures/<id>/`，执行 `dumpcap -i <iface> [-f <filter>] [-s <snaplen>] [-p] -B <bufferMiB> -b filesize:<ringFilesizeMB*1024> -b files:<ringFiles> -w <dir>/capture.pcapng [-a duration:N|-a packets:N]`（**不要传 `-S`**：dumpcap 4.2.2 中 `-S` 是 run_once 选项，与 `-b` 环形多文件互斥，会报 `Ring buffer requested, but a capture isn't being done.` 并退出不抓包）；丢包统计在抓包结束时解析 dumpcap stderr 汇总行 `Packets received/dropped on interface '<x>': R/D`（见 `applySummaryLines`）；
@@ -99,6 +101,7 @@ GET  /api/captures/{id}/events
 4. **统计**：按需对当前采集目录内（或过滤后）文件调用 `tshark -q -z conv,<proto>`/`endpoints,<proto>`/`io,phs`/`io,stat,<interval>`/`expert`，返回文本/JSON；界面展示。
 5. **停止与释放**：收到 stop 或自动停止条件触发（`-a`）后，向 dumpcap 发送 SIGTERM，等待其刷盘退出；更新状态、做最后一次解析；保留文件供导出/下载。
 6. **导出**：`tshark -r <files> [-Y <filter>] -w <out>.pcapng`（或 `mergecap -w` + `editcap` 转换 `.pcap`/`-F pcap`），流式下载；导出路径不阻塞抓包进程。
+7. **删除**：`DELETE /api/captures/{id}` 对内存会话与历史会话都适用：先标记 `removing` 并停止运行中的 dumpcap（等待退出），再等后台解析循环结束（`parseDone`）与惰性解析释放（`parseMu`），最后删除 `captures/<id>/` 并从会话列表移除。抓包启动失败时清理本次新建的采集目录，避免残留空目录在下次启动被扫描成历史会话。
 
 **丢包与缓存策略（必须遵守）**：
 - 采集缓冲：`dumpcap -B` 默认 16 MiB（可配最大 1024 MiB），文档说明增大可减少丢包；
@@ -122,6 +125,7 @@ GET  /api/captures/{id}/events
 - 字段/协议索引缓存、分页、显示过滤器查询；
 - 统计类型/格式、导出文件可读性；
 - 运行时缺失降级、采集目录清理与环形文件覆盖；
+- 会话删除（`DELETE /api/captures/{id}`：内存会话/运行中会话/历史会话，目录被删除、不存在返回 404）、重启扫描历史会话与编号顺延、历史会话首次查询惰性解析；
 - 前端相对路径与 SSE/轮询。
 
 ## 修改日志
@@ -130,3 +134,4 @@ GET  /api/captures/{id}/events
 | --- | --- | --- |
 | 2026-12-30 | 0.1.0 | 新建 tshark 模块设计 |
 | 2026-12-30 | 0.1.0 | 按实现同步：`Runtime`（runtime.go）、`Capture`/`CaptureConfig`/`captureManager`（capture.go）、`parseFieldsLine` 增量解析（parser.go）、`fieldsIndex` 查询/统计/导出/导入（query.go）、`server` API（api.go）；接口补充 `POST /api/import`，`GET /api/captures/{id}/packets` 返回 `offset/limit/filter` 回显；统计 `conv/endpoints` 支持 `proto` 参数（默认 tcp）；实现细化：`_ws.col.*` 列伪字段、dumpcap 退出汇总行统计解析（`-S` 与 `-b` 互斥，修复抓包失败）、截断文件退出码 2 处理、内存环形缓存 5000 条、`-G fields` 列索引解析 |
+| 2026-12-31 | 0.1.0 | TASK-002：`loadHistory` 启动扫描 `captures/c-NNN` 登记历史会话（`History`/`history` 字段、`nextID` 顺延）；`ensureHistoryParsed` 首次查看触发惰性解析；`remove` 打 `removing`、等 `parseDone`/`parseMu` 后删目录；`parseOnce` 加 `parseMu` 串行化；`start` 失败清理新建目录；前端新增「删除」按钮与删除确认弹窗 |

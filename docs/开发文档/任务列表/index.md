@@ -27,6 +27,7 @@
 | 编号 | 标题 | 需求 | 设计 | 用例 | 审核 | 模块 | 状态 | 档位 | 文档 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | TASK-001 | ffos tshark 抓包分析应用（com.ffos.tshark） | [需求分析/REQ-001-tshark-抓包分析.md](../需求分析/REQ-001-tshark-抓包分析.md) | [详细设计/tshark/README.md](../详细设计/tshark/README.md) | [详细设计/测试设计/用例/tshark.md](../详细设计/测试设计/用例/tshark.md) | — | tshark | 已完成 | full | [plans/TASK-001.md](plans/TASK-001.md) |
+| TASK-002 | 抓包会话与历史目录删除功能 | — | [详细设计/tshark/README.md](../详细设计/tshark/README.md) | [详细设计/测试设计/用例/tshark.md](../详细设计/测试设计/用例/tshark.md) | — | tshark | 已完成 | tweak | [plans/TASK-002.md](plans/TASK-002.md) |
 
 关联列写相对文档根的纯文本路径；没有的写 `—`。若用 Markdown 链接，链接按本文件所在目录解析，用 `../` 指回文档根。纯重构 / 杂务的需求列写 `—`。
 
@@ -35,15 +36,18 @@
 | 编号 | 标题 | 状态 | 计划 |
 | --- | --- | --- | --- |
 | TASK-001 | ffos tshark 抓包分析应用（com.ffos.tshark） | 已完成 | [plans/TASK-001.md](plans/TASK-001.md) |
+| TASK-002 | 抓包会话与历史目录删除功能 | 已完成 | [plans/TASK-002.md](plans/TASK-002.md) |
 
 ### 按模块
 
 | 模块 | 编号 | 标题 | 状态 |
 | --- | --- | --- | --- |
 | tshark | TASK-001 | ffos tshark 抓包分析应用（com.ffos.tshark） | 已完成 |
+| tshark | TASK-002 | 抓包会话与历史目录删除功能 | 已完成 |
 
 ### 按阶段
 
 | 阶段 | 编号 | 标题 | 状态 |
 | --- | --- | --- | --- |
 | 实现与验证 | TASK-001 | ffos tshark 抓包分析应用（com.ffos.tshark） | 已完成 |
+| 实现与验证 | TASK-002 | 抓包会话与历史目录删除功能 | 已完成 |

@@ -4,7 +4,7 @@
 | --- | --- |
 | 模块 | tshark |
 | 关联设计 | 详细设计/tshark/README.md |
-| 更新日期 | 2026-12-30 |
+| 更新日期 | 2026-12-31 |
 
 ## 用例清单
 
@@ -26,6 +26,9 @@
 | TC-TSHARK-014 | REQ-001 | 采集目录写满环形上限 | 1. 配置小 `ringFilesizeMB`/`ringFiles` 抓包 2. 观察目录文件 | 旧文件被 dumpcap 覆盖，磁盘占用不超过上限；界面给出覆盖提示 | 手工/桩测试 |
 | TC-TSHARK-015 | REQ-001 | 前端静态页面 | 1. 浏览器打开 `/apps/com.ffos.tshark/` 2. 检查资源与 API 路径 | 所有资源/API 为相对路径（无 `/` 开头）；Host Bridge `v:1` 消息正常 | `ui/app_test.mjs`（node）+ 手工 |
 | TC-TSHARK-016 | REQ-001 | 文档与符号规则表已更新 | 1. 运行 `doc_lint.py` 2. 运行 `doc_symbols.py` | 0 error / 0 warning、符号全部 PASS | 命令 |
+| TC-TSHARK-017 | TASK-002 | 存在已停止/导入/运行中的会话 | 1. `DELETE api/captures/{id}` 2. 再次 `GET api/captures` 3. 删除不存在 id | 返回 204，会话从列表消失且 `captures/<id>/` 被删除；运行中会话先停止 dumpcap 再删除；不存在返回 404 `NOT_FOUND` | `server/server_test.go` 的 TestDeleteCapture / TestDeleteRunningCapture |
+| TC-TSHARK-018 | TASK-002 | 数据目录 `captures/` 下存在上次运行遗留的 `c-001`、`c-003` 目录 | 1. 启动服务 2. `GET api/captures` 3. 首次请求历史会话包列表 4. 导入新文件 5. 删除历史会话 | 历史目录以 `history:true`、标题「历史会话」列出；首次查看惰性解析出包；新会话编号从 `c-004` 起不与历史目录重号；历史会话可删除且目录被移除 | `server/server_test.go` 的 TestLoadHistoryCaptures + 本机真实 tshark 冒烟 |
+| TC-TSHARK-019 | TASK-002 | 前端静态页面 | 1. 浏览器打开 `/apps/com.ffos.tshark/` 2. 选中会话点「删除」3. 取消/确认弹窗 4. 确认删除 | 「删除」按钮在有会话时可用；弹出应用内确认弹窗（含会话、大小与运行中提示）；确认后调用 `DELETE api/captures/{id}` 并刷新列表；取消不删除 | `ui/app.js` 手工/静态检查（`node --check`、ID 引用校验） |
 
 ## 维护规则
 
